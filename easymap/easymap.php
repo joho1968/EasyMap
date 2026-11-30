@@ -11,7 +11,9 @@
  * Plugin Name:       EasyMap
  * Plugin URI:        https://code.webbplatsen.net/wordpress/easymap/
  * Description:       Uncomplicated map functionality for WordPress
- * Version:           1.1.2
+ * Version:           1.2.0
+ * Requires at least: 6.0
+ * Requires PHP:      8.1
  * Author:            WebbPlatsen, Joaquim Homrighausen <joho@webbplatsen.se>
  * Author URI:        https://webbplatsen.se/
  * License:           GPL-2.0+
@@ -51,15 +53,13 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 define( 'EASYMAP_WORDPRESS_PLUGIN',        true                    );
-define( 'EASYMAP_VERSION',                 '1.1.2'                 );
+define( 'EASYMAP_VERSION',                 '1.2.0'                 );
 define( 'EASYMAP_REV',                     1                       );
 define( 'EASYMAP_PLUGINNAME_SLUG',         'easymap'               );
 define( 'EASYMAP_DEFAULT_PREFIX',          'easymap'               );
 define( 'EASYMAP_DB_VERSION',              1                       );
 define( 'EASYMAP_ICONSTYLE_DASHICONS',     0 /* default */         );
 define( 'EASYMAP_ICONSTYLE_FA',            1                       );
-define( 'EASYMAP_DEBUG',                   false                   );
-define( 'EASYMAP_DEBUG_OPTIONS',           false                   );
 define( 'EASYMAP_LOCATION_LIST_PAGE_NAME', 'easymap-locations'     );
 define( 'EASYMAP_DEFAULT_MARKER_COLOR',    '#ffa31a'               );
 define( 'EASYMAP_ADDRESS_TEMPLATE_EU',     1                       );
@@ -69,6 +69,7 @@ define( 'EASYMAP_ADDRESS_TEMPLATE_CUSTOM', 4                       );
 
 include_once( ABSPATH . 'wp-admin/includes/plugin.php' );
 require_once( plugin_dir_path( __FILE__ ) . 'include/class_easymap_util.inc.php' );
+require_once( plugin_dir_path( __FILE__ ) . 'include/easymap-options.inc.php' );
 
 class EasyMap {
     public static $instance = null;
@@ -78,16 +79,18 @@ class EasyMap {
     protected int $easymap_icon_style;                         // @since 1.0.0
     protected $easymap_locale;                                 // @since 1.0.0
     protected $easymap_tz_string;                              // @since 1.0.0
-    protected $easymap_nonce;                                  // @since 1.0.0
-    protected $easymap_ajax_url;                               // @since 1.0.0
     protected $easymap_did_map_shortcode;                      // @since 1.0.0
     protected $easymap_templates;                              // @since 1.0.0
     protected $easymap_form_tab;                               // @since 1.0.0
+    protected $easymap_import_tab = 'easymap-locations-import-json';
+    protected $easymap_import_notice = '';
     protected $EasyMap_Templates_ID;                           // @since 1.0.1
 
     protected $easymap_location_list;                          // @since 1.0.0
+    protected $easymap_map_provider;
     protected $easymap_google_disable_notifications;           // @since 1.0.0
     protected $easymap_google_geodata_api_key;                 // @since 1.0.0
+    protected $easymap_google_geocoding_api_key;
     protected $easymap_google_default_marker_color;            // @since 1.0.0
 
     protected $easymap_google_language;                        // @since 1.0.0
@@ -118,14 +121,6 @@ class EasyMap {
      * Start me up ...
      */
     public function __construct( string $version = '' ) {
-        if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-            if ( ! empty( $_POST ) ) {
-                error_log( basename( __FILE__ ) . ' (' . __FUNCTION__ . '): POST' . "\n" . var_export( $_POST, true ) );
-            }
-            if ( ! empty( $_REQUEST ) ) {
-                error_log( basename( __FILE__ ) . ' (' . __FUNCTION__ . '): REQUEST' . "\n" . var_export( $_REQUEST, true ) );
-            }
-        }
         if ( empty( $version ) ) {
             if ( defined( 'EASYMAP_VERSION' ) ) {
                 $this->easymap_plugin_version = EASYMAP_VERSION;
@@ -144,22 +139,8 @@ class EasyMap {
             );
         // Utilities
         $this->Utility = EasyMap_Utility::getInstance();
-        if ( ! is_object( $this->Utility ) ) {
-            error_log( basename(__FILE__) . ' (' . __FUNCTION__ . '): Unable to create $Utility instance (?)' );
-        }
-        // Try to retain our last used tab. This is lost since WordPress
-        // actually calls the constructor twice on an options.php form page
-        if ( ! empty( $_POST['easymap-form-tab'] ) ) {
-            $this->easymap_form_tab = sanitize_key( $_POST['easymap-form-tab'] );
-            update_option( 'easymap-form-tab', $this->easymap_form_tab );
-        } else {
-            $this->easymap_form_tab = get_option( 'easymap-form-tab', null );
-            if ( $this->easymap_form_tab === null ) {
-                $this->easymap_form_tab = '';
-            }
-        }
-        // No shortcode handled at this point
-        $easymap_did_map_shortcode = false;
+        $this->easymap_form_tab = $this->easymap_validate_setting( get_option( 'easymap-form-tab' ), 'tab' );
+        $this->easymap_did_map_shortcode = false;
         // Figure out our locale
         $this->easymap_tz_string = get_option( 'timezone_string', '!*!' );
         $wp_charset = get_bloginfo( 'charset' );
@@ -178,15 +159,9 @@ class EasyMap {
         }
         // See if Shortcodes for Font Awesome (SCFA) is present
         if ( is_plugin_active( 'shortcodes-for-font-awesome/scfa.php' ) ) {
-            if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-                error_log( basename(__FILE__) . ' (' . __FUNCTION__ . '): Using FontAwesome (SCFA)' );
-            }
             $this->easymap_have_scfa = true;
             $this->easymap_icon_style = (int)EASYMAP_ICONSTYLE_FA;
         } else {
-            if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-                error_log( basename(__FILE__) . ' (' . __FUNCTION__ . '): Using DashIcons' );
-            }
             $this->easymap_have_scfa = false;
             $this->easymap_icon_style = (int)EASYMAP_ICONSTYLE_DASHICONS;
         }
@@ -197,154 +172,58 @@ class EasyMap {
         // Configuration
         // Fetch options and setup defaults
         // ..Location list (stored as WordPress option)
-        $this->easymap_location_list = @ json_decode( get_option( 'easymap-location-list', null ), true, 3 );
-        if ( ! is_array( $this->easymap_location_list ) || empty( $this->easymap_location_list ) ) {
-            if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-                error_log( basename(__FILE__) . ' (' . __FUNCTION__ . '): Re-initializing location list' );
-            }
-            $ainit = array();
-            $brec = $this->easymap_init_location( false );
-            for ( $i = 1; $i < 201; $i++ ) {
-                $brec['id'] = $i;
-                $ainit[$i] = $brec;
-            }
-            $this->easymap_location_list = $ainit;
-            update_option( 'easymap-location-list', wp_json_encode( $this->easymap_location_list ) );
-        }
+        $locations = get_option( 'easymap-location-list' );
+        $locations = is_string( $locations ) ? json_decode( $locations, true, 3 ) : null;
+        $this->easymap_location_list = $this->easymap_load_locations( $locations );
         // ..Google Maps
-        $this->easymap_google_disable_notifications = get_option( 'easymap-google-disable-notifications', null );
-        if ( $this->easymap_google_disable_notifications === null || ! $this->easymap_google_disable_notifications ) {
-            if ( $this->easymap_google_disable_notifications === null ) {
-                update_option( 'easymap-google-disable-notifications', 0 );
-            }
-            $this->easymap_google_disable_notifications = false;
-        } else {
-            $this->easymap_google_disable_notifications = true;
-        }
-        $this->easymap_google_geodata_api_key = get_option( 'easymap-google-geodata-api-key', null );
-        if ( $this->easymap_google_geodata_api_key === null ) {
-            $this->easymap_google_geodata_api_key = '';
-        } else {
-            $this->easymap_google_geodata_api_key = sanitize_text_field( $this->easymap_google_geodata_api_key );
-        }
-        if ( empty( $this->easymap_google_geodata_api_key ) && ! $this->easymap_google_disable_notifications ) {
+        $this->easymap_google_disable_notifications = $this->easymap_option_enabled( 'easymap-google-disable-notifications' );
+        $browser_key = get_option( 'easymap-google-geodata-api-key', '' );
+        $this->easymap_google_geodata_api_key = $this->easymap_validate_setting( $browser_key, 'key' ) ?: '';
+        $provider = $this->easymap_validate_setting( get_option( 'easymap-map-provider' ), 'provider' );
+        $this->easymap_map_provider = $provider ?: 'google';
+        $server_key = get_option( 'easymap-google-geocoding-api-key', $browser_key );
+        $this->easymap_google_geocoding_api_key = $this->easymap_validate_setting( $server_key, 'key' ) ?: '';
+        if ( 'google' === $this->easymap_map_provider && '' === $this->easymap_google_geodata_api_key && ! $this->easymap_google_disable_notifications ) {
             add_action( 'admin_notices', [$this, 'easymap_admin_alert_missing_google_geodata_apikey'] );
         }
         $this->easymap_google_default_marker_color = get_option( 'easymap-google-default-marker-color', null );
         if ( $this->easymap_google_default_marker_color === null || empty( $this->easymap_google_default_marker_color ) ) {
             $this->easymap_google_default_marker_color = EASYMAP_DEFAULT_MARKER_COLOR;
         }
-        $this->easymap_google_language = get_option( 'easymap-google-language', null );
-        if ( $this->easymap_google_language === null || empty( $this->easymap_google_language ) ) {
-            $this->easymap_google_language = $wp_lang;
-            update_option( 'easymap-google-language', $this->easymap_google_language );
+        $this->easymap_google_language = $this->easymap_validate_setting( get_option( 'easymap-google-language', '' ), 'locale' ) ?: $wp_lang;
+        $this->easymap_google_region = $this->easymap_validate_setting( get_option( 'easymap-google-region', '' ), 'locale' ) ?: 'EU';
+        $this->easymap_google_country = $this->easymap_validate_setting( get_option( 'easymap-google-country', '' ), 'country' ) ?: '';
+        $this->easymap_google_start_lat = $this->easymap_coordinate( get_option( 'easymap-google-start-lat', '' ), 90 );
+        $this->easymap_google_start_lng = $this->easymap_coordinate( get_option( 'easymap-google-start-lng', '' ), 180 );
+        $this->easymap_google_start_zoom = $this->easymap_validate_setting( get_option( 'easymap-google-start-zoom', '' ), 'zoom' );
+        $this->easymap_google_show_poi = $this->easymap_option_enabled( 'easymap-google-show-poi' );
+        $this->easymap_google_show_transit = $this->easymap_option_enabled( 'easymap-google-show-transit' );
+        $this->easymap_google_show_landscape = $this->easymap_option_enabled( 'easymap-google-show-landscape' );
+        $this->easymap_google_show_typeselector = $this->easymap_option_enabled( 'easymap-google-show-typeselector' );
+        $this->easymap_google_show_fullscreen = $this->easymap_option_enabled( 'easymap-google-show-fullscreen' );
+        $this->easymap_google_show_streetview = $this->easymap_option_enabled( 'easymap-google-show-streetview' );
+        $this->easymap_google_greedy_control = $this->easymap_option_enabled( 'easymap-google-greedy-control' );
+        $this->easymap_google_marker_animation = $this->easymap_option_enabled( 'easymap-google-marker-animation' );
+        $this->easymap_google_marker_hovereffect = $this->easymap_option_enabled( 'easymap-google-marker-hovereffect' );
+        $this->easymap_settings_remove = $this->easymap_option_enabled( 'easymap-settings-remove' );
+        $template = get_option( 'easymap-google-marker-address-template', EASYMAP_ADDRESS_TEMPLATE_EU );
+        $this->easymap_google_marker_address_template = $this->easymap_validate_setting( $template, 'template_id' ) ?: EASYMAP_ADDRESS_TEMPLATE_EU;
+        $template_data = get_option( 'easymap-google-marker-address-data', '' );
+        if ( is_array( $template_data ) && count( $template_data ) === count( array_filter( $template_data, 'is_string' ) ) ) {
+            $template_data = implode( '{br}', $template_data );
         }
-        $this->easymap_google_region = get_option( 'easymap-google-region', null );
-        if ( $this->easymap_google_region === null || empty( $this->easymap_google_region ) ) {
-            $this->easymap_google_region = 'EU';
-            update_option( 'easymap-google-region', $this->easymap_google_region );
-        }
-        $this->easymap_google_country = get_option( 'easymap-google-country', null );
-        if ( $this->easymap_google_region === null || empty( $this->easymap_google_region ) ) {
-            $this->easymap_google_region = '';
-        }
-        $this->easymap_google_start_lng = get_option( 'easymap-google-start-lng', null );
-        if ( $this->easymap_google_start_lng === null || empty( $this->easymap_google_start_lng ) ) {
-            $this->easymap_google_start_lng = '';
-        }
-        $this->easymap_google_start_lat = get_option( 'easymap-google-start-lat', null );
-        if ( $this->easymap_google_start_lat === null || empty( $this->easymap_google_start_lat ) ) {
-            $this->easymap_google_start_lat = '';
-        }
-        $this->easymap_google_start_zoom = get_option( 'easymap-google-start-zoom', null );
-        $initial_zoom = $this->easymap_google_start_zoom;
-        if ( $this->easymap_google_start_zoom === null ) {
-            $this->easymap_google_start_zoom = '';
-        } elseif ( (int)$this->easymap_google_start_zoom > 18 ) {
-            $this->easymap_google_start_zoom = 18;
-        } elseif ( (int)$this->easymap_google_start_zoom < 1 ) {
-            $this->easymap_google_start_zoom = '';
-        }
-        if ( $this->easymap_google_start_zoom != $initial_zoom ) {
-            update_option( 'easymap-start-zoom', $this->easymap_google_start_zoom );
-        }
-        $this->easymap_google_show_poi = get_option( 'easymap-google-show-poi', null );
-        if ( $this->easymap_google_show_poi === null || ! $this->easymap_google_show_poi ) {
-            $this->easymap_google_show_poi = false;
-        } else {
-            $this->easymap_google_show_poi = true;
-        }
-        $this->easymap_google_show_transit = get_option( 'easymap-google-show-transit', null );
-        if ( $this->easymap_google_show_transit === null || ! $this->easymap_google_show_transit ) {
-            $this->easymap_google_show_transit = false;
-        } else {
-            $this->easymap_google_show_transit = true;
-        }
-        $this->easymap_google_show_landscape = get_option( 'easymap-google-show-landscape', null );
-        if ( $this->easymap_google_show_landscape === null || ! $this->easymap_google_show_landscape ) {
-            $this->easymap_google_show_landscape = false;
-        } else {
-            $this->easymap_google_show_landscape = true;
-        }
-        $this->easymap_google_show_typeselector = get_option( 'easymap-google-show-typeselector', null );
-        if ( $this->easymap_google_show_typeselector === null || ! $this->easymap_google_show_typeselector ) {
-            $this->easymap_google_show_typeselector = false;
-        } else {
-            $this->easymap_google_show_typeselector = true;
-        }
-        $this->easymap_google_show_fullscreen = get_option( 'easymap-google-show-fullscreen', null );
-        if ( $this->easymap_google_show_fullscreen === null || ! $this->easymap_google_show_fullscreen ) {
-            $this->easymap_google_show_fullscreen = false;
-        } else {
-            $this->easymap_google_show_fullscreen = true;
-        }
-        $this->easymap_google_show_streetview = get_option( 'easymap-google-show-streetview', null );
-        if ( $this->easymap_google_show_streetview === null || ! $this->easymap_google_show_streetview ) {
-            $this->easymap_google_show_streetview = false;
-        } else {
-            $this->easymap_google_show_streetview = true;
-        }
-        $this->easymap_google_greedy_control = get_option( 'easymap-google-greedy-control', null );
-        if ( $this->easymap_google_greedy_control === null || ! $this->easymap_google_greedy_control ) {
-            $this->easymap_google_greedy_control = false;
-        } else {
-            $this->easymap_google_greedy_control = true;
-        }
-        $this->easymap_google_marker_animation = get_option( 'easymap-google-marker-animation', null );
-        if ( $this->easymap_google_marker_animation === null || ! $this->easymap_google_marker_animation ) {
-            $this->easymap_google_marker_animation = false;
-        } else {
-            $this->easymap_google_marker_animation = true;
-        }
-        $this->easymap_google_marker_hovereffect = get_option( 'easymap-google-marker-hovereffect', null );
-        if ( $this->easymap_google_marker_hovereffect === null || ! $this->easymap_google_marker_hovereffect ) {
-            $this->easymap_google_marker_hovereffect = false;
-        } else {
-            $this->easymap_google_marker_hovereffect = true;
-        }
-        $this->easymap_settings_remove = get_option( 'easymap-settings-remove', null );
-        if ( $this->easymap_settings_remove === null || ! $this->easymap_settings_remove ) {
-            $this->easymap_settings_remove = false;
-        } else {
-            $this->easymap_settings_remove = true;
-        }
-        $this->easymap_google_marker_address_template = get_option( 'easymap-google-marker-address-template', null );
-        if ( $this->easymap_google_marker_address_template === null || ! $this->easymap_google_marker_address_template ) {
-            if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-                error_log( basename(__FILE__) . ' (' . __FUNCTION__ . '): No template set, using EU as default' );
-            }
-            $this->easymap_google_marker_address_template = EASYMAP_ADDRESS_TEMPLATE_EU;
-            update_option( 'easymap-google-marker-address-template', $this->easymap_google_marker_address_template );
-        }
-        $this->easymap_google_marker_address_data = get_option( 'easymap-google-marker-address-data', null );
-        if ( $this->easymap_google_marker_address_data === null || empty( $this->easymap_google_marker_address_data ) ) {
-            if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-                error_log( basename(__FILE__) . ' (' . __FUNCTION__ . '): Empty custom template, copying from current' );
-            }
+        $this->easymap_google_marker_address_data = is_string( $template_data ) ? wp_kses_post( $template_data ) : '';
+        if ( '' === $this->easymap_google_marker_address_data ) {
             $this->easymap_google_marker_address_data = $this->easymap_template_to_data( (int)$this->easymap_google_marker_address_template );
-            update_option( 'easymap-google-marker-address-data', $this->easymap_google_marker_address_data );
         }
-        // Setup useful array with template IDs and names
+        add_filter( 'plugin_action_links_' . plugin_basename( __FILE__ ), [$this, 'easymap_settings_link'] );
+    }
+
+    protected function easymap_option_enabled( string $name ) : bool {
+        return( '1' === $this->easymap_validate_setting( get_option( $name ), 'toggle' ) );
+    }
+
+    protected function easymap_setup_templates() {
         $this->easymap_templates = array();
         foreach( $this->EasyMap_Templates_ID as $k => $v) {
             $template_data = $this->easymap_template_to_data( $v );
@@ -364,8 +243,6 @@ class EasyMap {
                 'data' => $template_data,
             );
         }
-        // Add 'Settings' link in plugin list
-        add_filter( 'plugin_action_links_' . plugin_basename( __FILE__ ), [$this, 'easymap_settings_link']);
     }
     /**
      * Create empty location record.
@@ -422,18 +299,10 @@ class EasyMap {
                       '{city}, {state} {postalcode}';
                 break;
             case EASYMAP_ADDRESS_TEMPLATE_CUSTOM:
-                if ( empty( $this->easymap_google_marker_address_data ) ) {
-                    $rs = '';
-                } else {
-                    $rs = $this->easymap_google_marker_address_data;
-                }
-                if ( is_array( $rs ) ) {
-                    $as = $rs;
-                    $rs = '';
-                    foreach( $as as $k => $v ) {
-                        $rs .= $v;
-                    }
-                }
+                $rs = $this->easymap_google_marker_address_data ?? '';
+                break;
+            default:
+                $rs = '';
                 break;
         }// switch
         return( $rs );
@@ -459,7 +328,7 @@ class EasyMap {
      */
     public function easymap_admin_alert_missing_mbstring() {
         echo '<div class="notice notice-error"><br/>'.
-             '<p>' . $this->easymap_make_icon_html( 'errornotice' ) . '&nbsp;' .
+             '<p>' . wp_kses_post( $this->easymap_make_icon_html( 'errornotice' ) ) . '&nbsp;' .
              'EasyMap' . ': ' .
              esc_html__( 'mbstring-extensions are missing, contact server administrator to enable them', 'easymap' ) .
              '!' .
@@ -468,10 +337,9 @@ class EasyMap {
     }
     public function easymap_admin_alert_missing_google_geodata_apikey() {
         echo '<div class="notice notice-error"><br/>'.
-             '<p>' . $this->easymap_make_icon_html( 'errornotice' ) . '&nbsp;' .
+             '<p>' . wp_kses_post( $this->easymap_make_icon_html( 'errornotice' ) ) . '&nbsp;' .
              'EasyMap' . ': ' .
-             esc_html__( 'Please configure an API key to be used for Google Geodata services', 'easymap' ) .
-             '!' .
+             esc_html__( 'Configure a Google Maps API key or choose OpenStreetMap in EasyMap settings.', 'easymap' ) .
              '<br/><br/></p>';
         echo '</div>';
     }
@@ -489,9 +357,6 @@ class EasyMap {
     protected function easymap_resource_mtime( $filename ) {
         $filetime = @ filemtime( $filename );
         if ( $filetime === false ) {
-            if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-                error_log( basename(__FILE__) . ' (' . __FUNCTION__ . '): Failed to get mtime for "' . $filename . '"' );
-            }
             $filetime = $this->easymap_plugin_version;
         }
         return ( $filetime );
@@ -501,7 +366,11 @@ class EasyMap {
      *
      * @since 1.0.0
      */
-    public function easymap_setup_admin_css() {
+    public function easymap_setup_admin_css( string $hook_suffix ) {
+        if ( ! in_array( $hook_suffix, ['toplevel_page_easymap', 'easymap_page_easymap-locations', 'easymap_page_easymap-import', 'easymap_page_easymap-export'], true ) ) {
+            return;
+        }
+
         wp_enqueue_style( EASYMAP_PLUGINNAME_SLUG, plugin_dir_url( __FILE__ ) . 'css/easymap-admin.css',
                           array(),
                           $this->easymap_resource_mtime( dirname(__FILE__) . '/css/easymap-admin.css' ), 'all' );
@@ -509,7 +378,7 @@ class EasyMap {
                            plugin_dir_url( __FILE__ ) . 'js/easymap-admin.js',
                            array(),
                            $this->easymap_resource_mtime( dirname( __FILE__ ) . '/js/easymap-admin.js' ),
-                           false );
+                           true );
     }
     /**
      * Setup public CSS
@@ -527,8 +396,6 @@ class EasyMap {
                               array( EASYMAP_PLUGINNAME_SLUG ),
                               $this->easymap_resource_mtime( dirname( __FILE__ ) . '/css/easymap-public-custom.css' ),
                               'all' );
-        } elseif ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-            error_log( basename(__FILE__) . ' (' . __FUNCTION__ . '): Not loading custom CSS, not found or zero size' );
         }
     }
     /**
@@ -548,12 +415,12 @@ class EasyMap {
      */
     protected function easymap_make_icon_html( string $icon_name, string $add_class = '', string $add_title = '' ) {
         if ( ! empty( $add_class ) ) {
-            $add_class = ' ' . trim( $add_class ) . '"';
+            $add_class = ' ' . esc_attr( trim( $add_class ) ) . '"';
         } else {
             $add_class = '"';
         }
         if ( ! empty( $add_title ) ) {
-            $add_title = ' title="' . esc_html( trim( $add_title ) ) . '"';
+            $add_title = ' title="' . esc_attr( trim( $add_title ) ) . '"';
         }
         switch( $icon_name ) {
             case 'itemchecked':// Not technically an icon here
@@ -642,7 +509,7 @@ class EasyMap {
         if ( $return_html ) {
             return( $html );
         }
-        echo $html;
+        echo wp_kses_post( $html );
     }
     /**
      * Setup WordPress admin menu.
@@ -685,12 +552,15 @@ class EasyMap {
                            'manage_options',
                            EASYMAP_PLUGINNAME_SLUG. '-export',
                            [ $this, 'easymap_admin_export'] );
-        add_submenu_page ( EASYMAP_PLUGINNAME_SLUG,
+        $import_hook = add_submenu_page ( EASYMAP_PLUGINNAME_SLUG,
                            esc_html__( 'EasyMap', 'easymap' ) . ' - '.esc_html__( 'Import external data', 'easymap' ),
                            esc_html__( 'Import', 'easymap' ),
                            'manage_options',
                            EASYMAP_PLUGINNAME_SLUG. '-import',
                            [ $this, 'easymap_admin_import'] );
+        if ( $import_hook ) {
+            add_action( 'load-' . $import_hook, [$this, 'easymap_process_import'] );
+        }
     }
     /**
      * Setup WordPress admin options page.
@@ -704,100 +574,16 @@ class EasyMap {
             return;
         }
         //
-        $html = '
-            <script type="text/javascript">
-            var easymapAddressSelect;
-            const easymapSampleAddress = {sa:"Some street",sn:"68",ci:"Some city",st:"Some state",pc:"12345"};
-            const easymapAddressTemplates = [';
-
-        foreach( $this->easymap_templates as $k => $v ) {
-            $html .= '{id:' .$v['id'] . ',name:"' .esc_html( $v['name'] ) . '",data:"' . $v['data'] . '"},';
-        }
-        $html .= '];
-
-            function easymapTemplateDisplay(templateString) {
-                let easymap_info_regex = /{[\w+]+}/g ;
-                templateLines = templateString.split("{br}");
-                let htmlOut = templateLines.join("<br/>");
-                document.getElementById("easymap-template-display").innerHTML = htmlOut;
-                htmlOut = "";
-                templateLines.forEach(function(keyword,index,a) {
-                    let matches;
-                    let match;
-                    let replacement;
-                    do {
-                        matches = keyword.matchAll(easymap_info_regex);
-                        let matchCount = 0;
-                        for (match of matches) {
-                            matchCount++;
-                            switch(match[0]) {
-                                case "{streetname}":   replacement = easymapSampleAddress.sa; break;
-                                case "{streetnumber}": replacement = easymapSampleAddress.sn; break;
-                                case "{city}":         replacement = easymapSampleAddress.ci; break;
-                                case "{state}":        replacement = easymapSampleAddress.st; break;
-                                case "{postalcode}":   replacement = easymapSampleAddress.pc; break;
-                                default:               replacement = ""; break;
-                            }
-                            let new_keyword = keyword.substring(0, match.index) + replacement + keyword.substring(match.index+match[0].length);
-                            keyword = new_keyword;
-                            break;
-                        }
-                        if (matchCount == 0) {
-                            break;
-                        }
-                    } while (matches);
-                    htmlOut += keyword + "<br/>";
-                });
-                document.getElementById("easymap-template-address").innerHTML = htmlOut;
-            }
-            function easymapTemplateSelect() {
-              let selectedTemplate = false;
-              for (let template of easymapAddressTemplates) {
-                if (template.id == easymapAddressSelect.value) {
-                  selectedTemplate = template;
-                  break;
-                }
-              }
-              if (selectedTemplate) {
-                if (selectedTemplate.id == ' . EASYMAP_ADDRESS_TEMPLATE_CUSTOM . ') {
-                  /*Show custom template*/
-                  let customTemplate = document.getElementById("easymap-google-marker-address-data");
-                  customTemplate.classList.remove("easymap-is-hidden");
-                  document.getElementById("easymap-google-marker-address-data-label").classList.remove("easymap-is-hidden");
-                  /*Copy current content of custom template*/
-                  let template_content = customTemplate.value.split("\n");
-                  selectedTemplate.data = template_content.join("{br}");
-                } else {
-                  /*Hide custom template*/
-                  document.getElementById("easymap-google-marker-address-data").classList.add("easymap-is-hidden");
-                  document.getElementById("easymap-google-marker-address-data-label").classList.add("easymap-is-hidden");
-                }
-                easymapTemplateDisplay(selectedTemplate.data);
-              }
-            }
-            function easymapSettingsSetup() {
-              easymapAddressSelect = document.getElementById("easymap-google-marker-address-template");
-              easymapAddressSelect.addEventListener("change", easymapTemplateSelect);
-              easymapTemplateSelect();
-              document.getElementById("easymap-google-marker-address-data").addEventListener("keyup", easymapTemplateSelect);
-            }
-            if (document.readyState === "complete" ||
-                  (document.readyState !== "loading" && !document.documentElement.doScroll)) {
-              easymapSettingsSetup();
-            } else {
-              document.addEventListener("DOMContentLoaded", easymapSettingsSetup);
-            }
-            </script>';
-
+        $html = '';
         if ( empty( $this->easymap_form_tab ) ) {
             $this->easymap_form_tab = 'googlemaps';
         }
         // Output configuration options$action
         $tab_header = '<div class="wrap">';
-            $tab_header .= '<h1>' . $this->easymap_make_icon_html( 'appicon' ) . '&nbsp;&nbsp;' . esc_html( 'EasyMap' ) . '</h1>';
+            $tab_header .= '<h1>' . wp_kses_post( $this->easymap_make_icon_html( 'appicon' ) ) . '&nbsp;&nbsp;' . esc_html( 'EasyMap' ) . '</h1>';
             $tab_header .= '<p>' . esc_html__( 'These settings allow general configuration of EasyMap', 'easymap' ) . '</p>';
             $tab_header .= '<nav class="nav-tab-wrapper">';
-            $tab_header .= '<a data-toggle="easymap-googlemaps" href="#googlemaps" class="easymap-tab nav-tab">' . esc_html__( 'Google Maps', 'easymap' ) . '</a>';
+            $tab_header .= '<a data-toggle="easymap-googlemaps" href="#googlemaps" class="easymap-tab nav-tab">' . esc_html__( 'Maps', 'easymap' ) . '</a>';
             $tab_header .= '<a data-toggle="easymap-templates" href="#templates" class="easymap-tab nav-tab">' . esc_html__( 'Templates', 'easymap' ) . '</a>';
             $tab_header .= '<a data-toggle="easymap-shortcode" href="#shortcode" class="easymap-tab nav-tab">[' . esc_html__( 'shortcode', 'easymap' ) . ']</a>';
             $tab_header .= '<a data-toggle="easymap-about" href="#about" class="easymap-tab nav-tab">' . esc_html__( 'About', 'easymap' ) . '</a>';
@@ -835,25 +621,21 @@ class EasyMap {
             $html .= ob_get_contents();
             ob_end_clean();
             $html .= '</div>';//easymap-templates
-            $html .= '<div id="easymap-shortcode" class="easymap-tab-content easymap-is-hidden">'.
-                     '<p>'  .
-                     esc_html__( 'To use the plugin, you create a page or a post in WordPress and add the plugin shortcode', 'easymap' ) . '. ' .
-                     esc_html__( 'The shortcode will take its deftault values from the plugin configuration', 'easymap' ) .
-                     '<strong> ' . esc_html__( 'The shortcode can be used once on any given page load', 'easymap' ) . '.</strong>' .
-                     '.</p>';
-            $html .= '<p>' . esc_html__( 'The simplest usage form is', 'easymap' ) . ':' .
-                     '<pre>   [easymap_map /]</pre></p>';
-            $html .= '<p>' . esc_html__( 'You can also use parameters to override the default behavior', 'easymap' ) . ':' .
-                     '<pre>   [easymap_map markers="mydojo,5,8,9" poi="1" transit="0" /]</pre></p>';
-            $html .= '<p>' . esc_html__( 'The parameters available are', 'easymap' ) . ':' .
-                     '<pre>   markers=alias1,alias4,5,8,12</pre>' .
-                     '<pre>   poi=0|1</pre>' .
-                     '<pre>   transit=0|1</pre>' .
-                     '<pre>   landscape=0|1</pre>' .
-                     '<pre>   fullscreen=0|1</pre>' .
-                     '<pre>   streetview=0|1</pre>' .
-                     '<pre>   greedy=0|1</pre>' .
-                     '<pre>   zoom=1-18</pre>';
+            $html .= '<div id="easymap-shortcode" class="easymap-tab-content easymap-is-hidden">' .
+                     '<p>' . esc_html__( 'Add one EasyMap shortcode per page or post. Choose the provider on the Maps tab.', 'easymap' ) . '</p>' .
+                     '<h3>' . esc_html__( 'OpenStreetMap and Google Maps', 'easymap' ) . '</h3>' .
+                     '<p>' . esc_html__( 'Show all active locations with coordinates.', 'easymap' ) . '</p>' .
+                     '<pre><code>[easymap_map /]</code></pre>' .
+                     '<p>' . esc_html__( 'With no markers, the map uses the configured starting position or defaults to a world view.', 'easymap' ) . '</p>' .
+                     '<p>' . esc_html__( 'Show selected locations by ID or alias. Replace the sample IDs and aliases with your own.', 'easymap' ) . '</p>' .
+                     '<pre><code>[easymap_map markers="3,library" /]</code></pre>' .
+                     '<p>' . esc_html__( 'Set the starting zoom from 1 to 18.', 'easymap' ) . '</p>' .
+                     '<pre><code>[easymap_map zoom="12" /]</code></pre>' .
+                     '<h3>' . esc_html__( 'Google Maps only', 'easymap' ) . '</h3>' .
+                     '<p>' . esc_html__( 'Hide points of interest and transit labels.', 'easymap' ) . '</p>' .
+                     '<pre><code>[easymap_map poi="0" transit="0" /]</code></pre>' .
+                     '<p><code>poi</code>, <code>transit</code>, <code>landscape</code>, <code>fullscreen</code>, <code>streetview</code>, <code>greedy</code></p>' .
+                     '<p>' . esc_html__( 'Use 1 to enable an option or 0 to disable it.', 'easymap' ) . '</p>';
             $html .= '</div>';// easymap-shortcode
             $html .= '<div id="easymap-about" class="easymap-tab-content easymap-is-hidden">'.
                      '<p>'  . esc_html__( 'Thank you for installing', 'easymap' ) .' ' . 'EasyMap' . '!' . ' '.
@@ -903,6 +685,8 @@ class EasyMap {
             $html .= '</form>';
         $html .= '</div>'; // wrap
         //
+        settings_errors();
+        // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Escaped values and Settings API markup.
         echo $tab_header . $html;
     }
     /**
@@ -911,30 +695,30 @@ class EasyMap {
      * @since  1.0.0
      */
     public function easymap_settings() {
-        if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-            error_log( basename(__FILE__) . ' (' . __FUNCTION__ . ')' );
-        }
         if ( ! is_admin( ) || ! is_user_logged_in() || ! current_user_can( 'administrator' ) )  {
             return;
         }
+        $this->easymap_setup_templates();
         add_settings_section( 'easymap-settings', '', false, 'easymap' );
-          add_settings_field( 'easymap-google-disable-notifications', esc_html__( 'Disable notifications', 'easymap' ), [$this, 'easymap_setting_google_disable_notifications'], 'easymap', 'easymap-settings', ['label_for' => 'easymap-google-disable-notifications'] );
-          add_settings_field( 'easymap-google-geodata-api-key', esc_html__( 'Google Geodata API key', 'easymap' ), [$this, 'easymap_setting_google_geodata_api_key'], 'easymap', 'easymap-settings', ['label_for' => 'easymap-google-geodata-api-key'] );
-          add_settings_field( 'easymap-google-language', esc_html__( 'Localization', 'easymap' ), [$this, 'easymap_setting_google_language'], 'easymap', 'easymap-settings', ['label_for' => 'easymap-google-language'] );
-          add_settings_field( 'easymap-google-region', esc_html__( 'Region', 'easymap' ), [$this, 'easymap_setting_google_region'], 'easymap', 'easymap-settings', ['label_for' => 'easymap-google-region'] );
-          add_settings_field( 'easymap-google-country', esc_html__( 'Country', 'easymap' ), [$this, 'easymap_setting_google_country'], 'easymap', 'easymap-settings', ['label_for' => 'easymap-google-country'] );
+          add_settings_field( 'easymap-map-provider', esc_html__( 'Map provider', 'easymap' ), [$this, 'easymap_setting_map_provider'], 'easymap', 'easymap-settings', ['label_for' => 'easymap-map-provider'] );
+          add_settings_field( 'easymap-google-disable-notifications', esc_html__( 'Disable notifications', 'easymap' ), [$this, 'easymap_setting_google_disable_notifications'], 'easymap', 'easymap-settings', ['label_for' => 'easymap-google-disable-notifications', 'class' => 'easymap-google-only'] );
+          add_settings_field( 'easymap-google-geodata-api-key', esc_html__( 'Google Maps API key', 'easymap' ), [$this, 'easymap_setting_google_geodata_api_key'], 'easymap', 'easymap-settings', ['label_for' => 'easymap-google-geodata-api-key', 'class' => 'easymap-google-only'] );
+          add_settings_field( 'easymap-google-geocoding-api-key', esc_html__( 'Google Geocoding API key', 'easymap' ), [$this, 'easymap_setting_google_geocoding_api_key'], 'easymap', 'easymap-settings', ['label_for' => 'easymap-google-geocoding-api-key', 'class' => 'easymap-google-only'] );
+          add_settings_field( 'easymap-google-language', esc_html__( 'Localization', 'easymap' ), [$this, 'easymap_setting_google_language'], 'easymap', 'easymap-settings', ['label_for' => 'easymap-google-language', 'class' => 'easymap-google-only'] );
+          add_settings_field( 'easymap-google-region', esc_html__( 'Region', 'easymap' ), [$this, 'easymap_setting_google_region'], 'easymap', 'easymap-settings', ['label_for' => 'easymap-google-region', 'class' => 'easymap-google-only'] );
+          add_settings_field( 'easymap-google-country', esc_html__( 'Country', 'easymap' ), [$this, 'easymap_setting_google_country'], 'easymap', 'easymap-settings', ['label_for' => 'easymap-google-country', 'class' => 'easymap-google-only'] );
           add_settings_field( 'easymap-google-start-lat', esc_html__( 'Starting position', 'easymap' ), [$this, 'easymap_setting_google_start_pos'], 'easymap', 'easymap-settings', ['label_for' => 'easymap-google-start-lat'] );
           add_settings_field( 'easymap-google-start-lng', '', [$this, 'easymap_setting_no_output'], 'easymap', 'easymap-settings', array( 'class' => 'easymap-is-hidden' ) );
           add_settings_field( 'easymap-google-start-zoom', esc_html__( 'Initial zoom', 'easymap' ), [$this, 'easymap_setting_google_start_zoom'], 'easymap', 'easymap-settings', ['label_for' => 'easymap-google-start-zoom'] );
-          add_settings_field( 'easymap-google-show-poi', esc_html__( 'Map features', 'easymap' ), [$this, 'easymap_setting_google_features'], 'easymap', 'easymap-settings', ['label_for' => 'easymap-google-show-poi'] );
+          add_settings_field( 'easymap-google-show-poi', esc_html__( 'Map features', 'easymap' ), [$this, 'easymap_setting_google_features'], 'easymap', 'easymap-settings', ['label_for' => 'easymap-google-show-poi', 'class' => 'easymap-google-only'] );
           add_settings_field( 'easymap-google-show-transit', '', [$this, 'easymap_setting_no_output'], 'easymap', 'easymap-settings', array( 'class' => 'easymap-is-hidden' ) );
           add_settings_field( 'easymap-google-show-landscape', '', [$this, 'easymap_setting_no_output'], 'easymap', 'easymap-settings', array( 'class' => 'easymap-is-hidden' ) );
           add_settings_field( 'easymap-google-show-typeselector', '', [$this, 'easymap_setting_no_output'], 'easymap', 'easymap-settings', array( 'class' => 'easymap-is-hidden' ) );
           add_settings_field( 'easymap-google-show-fullscreen', '', [$this, 'easymap_setting_no_output'], 'easymap', 'easymap-settings', array( 'class' => 'easymap-is-hidden' ) );
           add_settings_field( 'easymap-google-show-streetview', '', [$this, 'easymap_setting_no_output'], 'easymap', 'easymap-settings', array( 'class' => 'easymap-is-hidden' ) );
           add_settings_field( 'easymap-google-greedy-control', '', [$this, 'easymap_setting_no_output'], 'easymap', 'easymap-settings', array( 'class' => 'easymap-is-hidden' ) );
-          add_settings_field( 'easymap-google-marker-animation', esc_html__( 'Bouncing markers', 'easymap' ), [$this, 'easymap_setting_google_marker_animation'], 'easymap', 'easymap-settings', ['label_for' => 'easymap-google-marker-animation'] );
-          add_settings_field( 'easymap-google-marker-hovereffect', esc_html__( 'Hover color switch', 'easymap' ), [$this, 'easymap_setting_google_marker_hover'], 'easymap', 'easymap-settings', ['label_for' => 'easymap-google-marker-hovereffect'] );
+          add_settings_field( 'easymap-google-marker-animation', esc_html__( 'Bouncing markers', 'easymap' ), [$this, 'easymap_setting_google_marker_animation'], 'easymap', 'easymap-settings', ['label_for' => 'easymap-google-marker-animation', 'class' => 'easymap-google-only'] );
+          add_settings_field( 'easymap-google-marker-hovereffect', esc_html__( 'Hover color switch', 'easymap' ), [$this, 'easymap_setting_google_marker_hover'], 'easymap', 'easymap-settings', ['label_for' => 'easymap-google-marker-hovereffect', 'class' => 'easymap-google-only'] );
           add_settings_field( 'easymap-settings-remove', esc_html__( 'Remove settings', 'easymap' ), [$this, 'easymap_setting_remove'], 'easymap', 'easymap-settings', ['label_for' => 'easymap-settings-remove'] );
         add_settings_section( 'easymap-templates', '', false, 'easymap' );
           add_settings_field( 'easymap-google-marker-address-template', esc_html__( 'Address template', 'easymap' ), [$this, 'easymap_setting_google_marker_address_template'], 'easymap', 'easymap-templates', ['label_for' => 'easymap-google-marker-address-template'] );
@@ -943,139 +727,163 @@ class EasyMap {
           // add Enable geolocation checkbox
           // add Map containter width,min-width,max-width, three fields, can be empty
           // add Map container height,min-height,max-height, three fields, can be empty
-        register_setting( 'easymap', 'easymap-google-disable-notifications' );
-        register_setting( 'easymap', 'easymap-google-geodata-api-key', ['type' => 'string', 'sanitize_callback' => [$this, 'easymap_setting_sanitize_google_geodata_api_key']] );
-        /*register_setting( 'easymap', 'easymap-google-default-marker-color', ['type' => 'string', 'sanitize_callback' => [$this, 'easymap_setting_sanitize_google_marker_color']] );*/
-        register_setting( 'easymap', 'easymap-google-language', ['type' => 'string', 'sanitize_callback' => [$this, 'easymap_setting_sanitize_google_language']] );
-        register_setting( 'easymap', 'easymap-google-region', ['type' => 'string', 'sanitize_callback' => [$this, 'easymap_setting_sanitize_google_region']] );
-        register_setting( 'easymap', 'easymap-google-country', ['type' => 'string', 'sanitize_callback' => [$this, 'easymap_setting_sanitize_google_country']] );
-        register_setting( 'easymap', 'easymap-google-start-lat', ['type' => 'string', 'sanitize_callback' => [$this, 'easymap_setting_sanitize_google_pos']] );
-        register_setting( 'easymap', 'easymap-google-start-lng', ['type' => 'string', 'sanitize_callback' => [$this, 'easymap_setting_sanitize_google_pos']] );
-        register_setting( 'easymap', 'easymap-google-start-zoom', ['type' => 'string', 'sanitize_callback' => [$this, 'easymap_setting_sanitize_google_zoom']] );
-        register_setting( 'easymap', 'easymap-google-show-poi' );
-        register_setting( 'easymap', 'easymap-google-show-transit' );
-        register_setting( 'easymap', 'easymap-google-show-landscape' );
-        register_setting( 'easymap', 'easymap-google-show-typeselector' );
-        register_setting( 'easymap', 'easymap-google-show-fullscreen' );
-        register_setting( 'easymap', 'easymap-google-show-streetview' );
-        register_setting( 'easymap', 'easymap-google-greedy-control' );
-        register_setting( 'easymap', 'easymap-google-marker-animation' );
-        register_setting( 'easymap', 'easymap-google-marker-hovereffect' );
-        register_setting( 'easymap', 'easymap-google-marker-address-template' );
-        register_setting( 'easymap', 'easymap-google-marker-address-data', ['type' => 'string', 'sanitize_callback' => [$this, 'easymap_setting_sanitize_custom_template']] );
-        register_setting( 'easymap', 'easymap-settings-remove' );
+        foreach ( easymap_options() as $name => $type ) {
+            register_setting( 'easymap', $name, [
+                'type' => 'string',
+                'sanitize_callback' => function ( $value ) use ( $name, $type ) {
+                    $value = $this->easymap_validate_setting( $value, $type );
+                    if ( false !== $value ) {
+                        return( $value );
+                    }
+                    add_settings_error( $name, 'easymap-invalid-setting', __( 'Invalid setting value', 'easymap' ) );
+                    return( get_option( $name, '' ) );
+                },
+            ] );
+        }
     }
-    /**
-     * Sanitize input.
-     *
-     * Basic cleaning/checking of user input. Not much to do really.
-     *
-     * @since  1.0.0
-     */
-    public function easymap_setting_sanitize_google_geodata_api_key( $input ) {
-        if ( ! is_admin( ) || ! is_user_logged_in() || ! current_user_can( 'administrator' ) )  {
-            return;
-        }
-        if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-            error_log( basename(__FILE__) . ' (' . __FUNCTION__ . ')' );
-        }
-        return( substr( sanitize_text_field( trim( $input ) ), 0, 200 ) );
-    }
-    public function easymap_setting_sanitize_google_language( $input ) {
-        if ( ! is_admin( ) || ! is_user_logged_in() || ! current_user_can( 'administrator' ) )  {
-            return;
-        }
-        if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-            error_log( basename(__FILE__) . ' (' . __FUNCTION__ . ')' );
-        }
-        return( $this->Utility->x_substr( sanitize_text_field( trim( $input ) ), 0, 16 ) );
-    }
-    public function easymap_setting_sanitize_google_region( $input ) {
-        if ( ! is_admin( ) || ! is_user_logged_in() || ! current_user_can( 'administrator' ) )  {
-            return;
-        }
-        if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-            error_log( basename(__FILE__) . ' (' . __FUNCTION__ . ')' );
-        }
-        return( $this->Utility->x_substr( sanitize_text_field( trim( $input ) ), 0, 16 ) );
-    }
-    public function easymap_setting_sanitize_google_country( $input ) {
-        if ( ! is_admin( ) || ! is_user_logged_in() || ! current_user_can( 'administrator' ) )  {
-            return;
-        }
-        if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-            error_log( basename(__FILE__) . ' (' . __FUNCTION__ . ')' );
-        }
-        return( $this->Utility->x_substr( sanitize_text_field( trim( $input ) ), 0, 64 ) );
-    }
-    /*
-    public function easymap_setting_sanitize_google_marker_color( $input ) {
-        if ( ! is_admin( ) || ! is_user_logged_in() || ! current_user_can( 'administrator' ) )  {
-            return;
-        }
-        if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-            error_log( basename(__FILE__) . ' (' . __FUNCTION__ . ')' );
-        }
-        return( sanitize_hex_color( substr( trim( $input ), 0, 7 ) ) );
-    }
-    */
-    public function easymap_setting_sanitize_textarea_setting( $input ) {
-        if ( ! is_admin( ) || ! is_user_logged_in() || ! current_user_can( 'administrator' ) )  {
-            return;
-        }
-        $input = explode( "\n", sanitize_textarea_field( $input ) );
-        $output = array();
-        foreach( $input as $one_line ) {
-            $one_line = trim( $this->Utility->x_substr( $one_line, 0, 80 ) );
-            if ( $this->Utility->x_strlen( $one_line ) > 0 ) {
-                $output[] = $one_line;
+
+    protected function easymap_validate_setting( $value, string $type ) {
+        if ( 'toggle' === $type ) {
+            if ( in_array( $value, [null, false, '', '0', 0], true ) ) {
+                return( '0' );
             }
+            return( in_array( $value, [true, '1', 1], true ) ? '1' : false );
         }
-        $input = @ wp_json_encode( $output );
-        return( $input );
+        if ( ! is_scalar( $value ) || is_bool( $value ) ) {
+            return( false );
+        }
+        $value = trim( (string)$value );
+        switch ( $type ) {
+            case 'provider':
+                return( in_array( $value, ['leaflet', 'google'], true ) ? $value : false );
+            case 'key':
+                return( preg_match( '/^[A-Za-z0-9_-]{0,200}$/D', $value ) ? $value : false );
+            case 'locale':
+                return( preg_match( '/^[A-Za-z0-9_-]{0,16}$/D', $value ) ? $value : false );
+            case 'country':
+                return( $this->Utility->x_substr( sanitize_text_field( $value ), 0, 64 ) );
+            case 'latitude':
+                return( $this->easymap_coordinate( $value, 90 ) );
+            case 'longitude':
+                return( $this->easymap_coordinate( $value, 180 ) );
+            case 'zoom':
+                if ( '' === $value ) {
+                    return( '' );
+                }
+                if ( ! is_numeric( $value ) ) {
+                    return( false );
+                }
+                // Preserve the integer zoom used by earlier versions and check the range before casting.
+                $zoom = (float)$value;
+                return( $zoom >= 1 && $zoom < 19 ? (string)(int)$zoom : false );
+            case 'template_id':
+                return( in_array( $value, array_map( 'strval', $this->EasyMap_Templates_ID ), true ) ? $value : false );
+            case 'template':
+                $lines = explode( "\n", str_replace( '{br}', "\n", $value ) );
+                foreach ( $lines as &$line ) {
+                    $line = trim( $this->Utility->x_substr( $line, 0, 80 ) );
+                }
+                unset( $line );
+                return( wp_kses_post( implode( '{br}', $lines ) ) );
+            case 'tab':
+                return( in_array( $value, ['googlemaps', 'templates', 'shortcode', 'about'], true ) ? $value : false );
+        }
+        return( false );
     }
-    public function easymap_setting_sanitize_google_pos( $input ) {
-        if ( ! is_admin( ) || ! is_user_logged_in() || ! current_user_can( 'administrator' ) )  {
-            return;
+
+    protected function easymap_coordinate( $value, int $limit ) {
+        if ( is_string( $value ) ) {
+            $value = trim( $value );
         }
-        return( substr( sanitize_text_field( trim( $input ) ), 0, 32 ) );
-    }
-    public function easymap_setting_sanitize_google_zoom( $input ) {
-        if ( ! is_admin( ) || ! is_user_logged_in() || ! current_user_can( 'administrator' ) )  {
-            return;
+        if ( '' === $value ) {
+            return( '' );
         }
-        $xs = substr( sanitize_text_field( trim( $input ) ), 0, 5 ) ;
-        if ( ! empty( $xs ) ) {
-            if ( (int)$xs > 18 || (int)$xs < 1 || ! is_numeric( $xs ) ) {
-                $xs = $this->easymap_google_start_zoom;
+        if ( is_string( $value ) && ! is_numeric( $value ) ) {
+            $directions = 90 === $limit ? 'NS' : 'EW';
+            if ( ! preg_match( '/^([+-]?)([0-9]+(?:[.,][0-9]+)?|[.,][0-9]+)\h*°?\h*([' . $directions . '])?$/iuD', $value, $parts ) ) {
+                return( false );
             }
+            $direction = strtoupper( $parts[3] ?? '' );
+            if ( '' !== $direction && '' !== $parts[1] ) {
+                return( false );
+            }
+            $sign = in_array( $direction, ['S', 'W'], true ) ? '-' : $parts[1];
+            $value = $sign . str_replace( ',', '.', $parts[2] );
         }
-        return( $xs );
+        if ( ! is_numeric( $value ) || ! is_finite( (float)$value ) || abs( (float)$value ) > $limit ) {
+            return( false );
+        }
+        return( str_replace( ',', '.', (string)(float)$value ) );
     }
-    public function easymap_setting_sanitize_custom_template( $input ) {
-        if ( ! is_admin( ) || ! is_user_logged_in() || ! current_user_can( 'administrator' ) )  {
-            return;
+
+    protected function easymap_location_id( $value ) : int {
+        if ( ! is_int( $value ) && ! is_string( $value ) ) {
+            return( 0 );
         }
-        if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-            error_log( basename(__FILE__) . ' (' . __FUNCTION__ . ')' );
+        if ( ! ctype_digit( (string)$value ) || (int)$value < 1 || (int)$value > 200 ) {
+            return( 0 );
         }
-        if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG && defined( 'EASYMAP_DEBUG_OPTIONS' ) && EASYMAP_DEBUG_OPTIONS ) {
-            error_log( 'Input: "' . print_r( $input, true ) . '"' );
-        }
-        // Accept {br}, just in case
-        $input = str_replace( '{br}', "\n", wp_kses_post( $input ) );
-        // Split on newline \n
-        $input = explode( "\n", $input );
-        // Put it all back together
-        $output = '';
-        foreach( $input as $one_line ) {
-            $output .= trim( $this->Utility->x_substr( $one_line, 0, 80 ) ) . '{br}';
-        }
-        if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG && defined( 'EASYMAP_DEBUG_OPTIONS' ) && EASYMAP_DEBUG_OPTIONS ) {
-            error_log( 'Output: "' . print_r( $output, true ) . '"' );
-        }
-        return( $output );
+        return( (int)$value );
     }
+
+    protected function easymap_load_locations( $locations = null ) : array {
+        $list = array();
+        $defaults = $this->easymap_init_location( false );
+        for ( $id = 1; $id <= 200; $id++ ) {
+            $row = $locations[$id] ?? array();
+            $list[$id] = $defaults;
+            if ( is_array( $row ) ) {
+                foreach ( array_intersect_key( $row, $defaults ) as $field => $value ) {
+                    if ( is_scalar( $value ) ) {
+                        $list[$id][$field] = 'ac' === $field ? (bool)$value : (string)$value;
+                    }
+                }
+            }
+            $list[$id]['id'] = $id;
+        }
+        return( $list );
+    }
+
+    protected function easymap_clean_location( array $row ) {
+        $defaults = $this->easymap_init_location( false );
+        $location = array();
+        foreach ( $defaults as $key => $default ) {
+            $value = $row[$key] ?? $default;
+            if ( ! is_scalar( $value ) ) {
+                return( false );
+            }
+            switch ( $key ) {
+                case 'id':
+                    $value = $this->easymap_location_id( $value );
+                    break;
+                case 'ac':
+                    $value = $this->easymap_validate_setting( $value, 'toggle' );
+                    if ( false === $value ) {
+                        return( false );
+                    }
+                    $value = '1' === $value;
+                    break;
+                case 'la':
+                case 'lo':
+                    $value = $this->easymap_coordinate( trim( (string)$value ), 'la' === $key ? 90 : 180 );
+                    if ( false === $value ) {
+                        return( false );
+                    }
+                    break;
+                case 'no':
+                    $value = wp_kses_post( $this->Utility->x_substr( trim( (string)$value ), 0, 1024 ) );
+                    break;
+                default:
+                    $lengths = ['al' => 64, 'co' => 7, 'sn' => 20];
+                    $value = trim( sanitize_text_field( (string)$value ) );
+                    $value = $this->Utility->x_substr( $value, 0, $lengths[$key] ?? 100 );
+                    break;
+            }
+            $location[$key] = $value;
+        }
+        return( $location );
+    }
+
     /**
      * Output input fields.
      *
@@ -1083,6 +891,13 @@ class EasyMap {
      */
     public function easymap_setting_no_output() {
         return( '' );
+    }
+    public function easymap_setting_map_provider() {
+        echo '<select name="easymap-map-provider" id="easymap-map-provider" aria-describedby="easymap-map-provider-description">';
+        echo '<option value="leaflet" ' . selected( $this->easymap_map_provider, 'leaflet', false ) . '>' . esc_html__( 'OpenStreetMap (Leaflet)', 'easymap' ) . '</option>';
+        echo '<option value="google" ' . selected( $this->easymap_map_provider, 'google', false ) . '>' . esc_html__( 'Google Maps', 'easymap' ) . '</option>';
+        echo '</select>';
+        echo '<p class="description" id="easymap-map-provider-description">' . esc_html__( 'OpenStreetMap needs no API key. Check the source of your saved coordinates before switching from Google Maps.', 'easymap' ) . '</p>';
     }
     public function easymap_setting_google_disable_notifications() {
         echo '<div class="easymap-role-option">';
@@ -1094,7 +909,11 @@ class EasyMap {
     public function easymap_setting_google_geodata_api_key() {
         echo '<input type="text" size="60" maxlength="200" id="easymap-google-geodata-api-key" name="easymap-google-geodata-api-key" value="' . esc_attr( $this->easymap_google_geodata_api_key ). '"';
         echo ' />';
-        echo '<p class="description">' . esc_html__( 'The Google Geodata API key as provided by Google', 'easymap' ) . '</p>';
+        echo '<p class="description">' . esc_html__( 'Restrict this key to your website and the Maps JavaScript API', 'easymap' ) . '</p>';
+    }
+    public function easymap_setting_google_geocoding_api_key() {
+        echo '<input type="password" size="60" maxlength="200" autocomplete="off" id="easymap-google-geocoding-api-key" name="easymap-google-geocoding-api-key" value="' . esc_attr( $this->easymap_google_geocoding_api_key ) . '" />';
+        echo '<p class="description">' . esc_html__( 'Restrict this key to the Geocoding API and your server IP. Leave empty to disable lookups.', 'easymap' ) . '</p>';
     }
     public function easymap_setting_google_language() {
         echo '<input type="text" size="5" maxlength="16" id="easymap-google-language" name="easymap-google-language" value="' . esc_attr( $this->easymap_google_language ). '"';
@@ -1125,11 +944,12 @@ class EasyMap {
         echo ' <strong>' . esc_html__( 'long', 'easymap' ) . '</strong> ';
         echo '<input type="text" size="16" maxlength="32" id="easymap-google-start-lng" name="easymap-google-start-lng" value="' . esc_attr( $this->easymap_google_start_lng ). '" />';
         echo '</label>';
-        echo '<p class="description">' . esc_html__( 'Starting position for Google Maps, defaults to auto position', 'easymap' ) .
+        echo '<p class="description">' . esc_html__( 'Use decimal coordinates with an optional degree sign and compass direction.', 'easymap' ) . '</p>';
+        echo '<p class="description">' . esc_html__( 'Leave both coordinates empty to fit the displayed locations. With no locations, the default is a world view.', 'easymap' ) .
              '</p>';
     }
     public function easymap_setting_google_start_zoom() {
-        echo '<input type="text" size="2" maxlength="2" id="easymap-google-start-zoom" name="easymap-google-start-zoom" value="' . esc_attr( $this->easymap_google_start_zoom ). '"';
+        echo '<input type="text" size="6" id="easymap-google-start-zoom" name="easymap-google-start-zoom" value="' . esc_attr( $this->easymap_google_start_zoom ). '"';
         echo ' />';
         echo '<p class="description">' . esc_html__( 'Starting map zoom level 1-18, leave empty for auto zoom', 'easymap' ) .
              '</p>';
@@ -1209,10 +1029,10 @@ class EasyMap {
     */
     public function easymap_setting_google_marker_address_template() {
         echo '<label for="easymap-google-marker-address-template"></label>';
-        echo '<select name="easymap-google-marker-address-template" id="easymap-google-marker-address-template" value="' . (int)$this->easymap_google_marker_address_template . '">';
+        echo '<select name="easymap-google-marker-address-template" id="easymap-google-marker-address-template" data-custom-template="' . (int)EASYMAP_ADDRESS_TEMPLATE_CUSTOM . '">';
         $found_selected = false;
         foreach( $this->easymap_templates as $k => $v ) {
-            echo '<option value="' . (int)$v['id'] . '"';
+            echo '<option value="' . (int)$v['id'] . '" data-template="' . esc_attr( $v['data'] ) . '"';
             if ( ! $found_selected && $v['id'] == $this->easymap_google_marker_address_template ) {
                 $found_selected = true;
                 echo ' selected';
@@ -1223,9 +1043,9 @@ class EasyMap {
     }
     public function easymap_setting_google_marker_address_data() {
         echo '<label for="easymap-google-marker-address-data" id="easymap-google-marker-address-data-label"></label>';
-        $template_str = str_replace( '{br}', "\n", esc_html( $this->easymap_google_marker_address_data ) );
+        $template_str = str_replace( '{br}', "\n", $this->easymap_google_marker_address_data );
         echo '<textarea name="easymap-google-marker-address-data" id="easymap-google-marker-address-data" cols="60" rows="5">' .
-             $template_str .
+             esc_textarea( $template_str ) .
              '</textarea>';
     }
     /**
@@ -1235,17 +1055,76 @@ class EasyMap {
      *
      * @since  1.0.0
      */
-    protected function easymap_admin_export_esc_csv( string $input ) : string {
-        return( $input );
+    protected function easymap_csv_text( string $value, bool $export ) : string {
+        if ( ! $export && 0 !== strpos( $value, "'" ) ) {
+            return( $value );
+        }
+        $text = $export ? $value : substr( $value, 1 );
+        if ( ! preg_match( '/^(?:[\t\r\n\x27]|[\s\x{FEFF}]*[=+@\x{FF1D}\x{FF0B}\x{FF0D}\x{FF20}-])/u', $text ) ) {
+            return( $value );
+        }
+        return( $export ? "'" . $text : $text );
     }
-    public function easymap_admin_export() {
-        global $wpdb;
 
+    protected function easymap_csv_columns() : array {
+        return array(
+            'id' => 'ID', 'al' => 'Alias', 'na' => 'Name', 'sa' => 'Street address',
+            'sn' => 'Street number', 'ci' => 'City', 'st' => 'State', 'pc' => 'Zip',
+            'ph' => 'Phone', 'em' => 'E-mail', 'ws' => 'Website', 'la' => 'Pos LAT',
+            'lo' => 'Pos LONG', 'ac' => 'Active', 'no' => 'Description',
+        );
+    }
+
+    protected function easymap_export_csv( array $locations ) : string {
+        $columns = $this->easymap_csv_columns();
+        $csv = new \SplTempFileObject( -1 );
+        $csv->setCsvControl( ',', '"', '\\' );
+        $csv->fputcsv( array_values( $columns ) );
+        foreach ( $locations as $location ) {
+            $row = array();
+            foreach ( $columns as $key => $label ) {
+                $value = $location[$key];
+                switch ( $key ) {
+                    case 'id':
+                    case 'ac':
+                        $value = (int)$value;
+                        break;
+                    case 'la':
+                    case 'lo':
+                        $value = $this->easymap_coordinate( $value, 'la' === $key ? 90 : 180 );
+                        break;
+                    default:
+                        $value = $this->easymap_csv_text( $value, true );
+                        break;
+                }
+                $row[] = $value;
+            }
+            $csv->fputcsv( $row );
+        }
+        $size = $csv->ftell();
+        $csv->rewind();
+        return( $csv->fread( $size ) );
+    }
+
+    protected function easymap_export_config() : array {
+        $config = array();
+        foreach ( easymap_options() as $name => $type ) {
+            if ( 'key' === $type || 'tab' === $type ) {
+                continue;
+            }
+            $value = 'provider' === $type ? $this->easymap_map_provider : $this->easymap_validate_setting( get_option( $name ), $type );
+            if ( false !== $value ) {
+                $config[] = ['option_name' => $name, 'option_value' => $value];
+            }
+        }
+        $config[] = ['easymap' => $this->easymap_plugin_version];
+        return( $config );
+    }
+
+    public function easymap_admin_export() {
         if ( ! is_admin( ) || ! is_user_logged_in() || ! current_user_can( 'administrator' ) )  {
             return;
         }
-        // Get ourselves a proper URL
-        $action = admin_url( 'admin.php' ) . '?page=' . EASYMAP_PLUGINNAME_SLUG;
         //
         $locations = array();
         foreach( $this->easymap_location_list as $k => $v ) {
@@ -1256,7 +1135,7 @@ class EasyMap {
         //
         $html = '';
         $tab_header = '<div class="wrap">';
-            $tab_header .= '<h1>' . $this->easymap_make_icon_html( 'appicon' ) . '&nbsp;&nbsp;' . esc_html( 'EasyMap' ) .
+            $tab_header .= '<h1>' . wp_kses_post( $this->easymap_make_icon_html( 'appicon' ) ) . '&nbsp;&nbsp;' . esc_html( 'EasyMap' ) .
                            ': <small>' . esc_html__( 'Export', 'easymap' ) . '</small></h1>';
             $tab_header .= '<p>' . esc_html__( 'Export various data', 'easymap' ) . '</p>';
             $tab_header .= '<nav class="nav-tab-wrapper">';
@@ -1272,7 +1151,7 @@ class EasyMap {
             $html .= '<p>' . esc_html__( 'Copy and paste this Base64 data into another EasyMap installation', 'easymap' ) . '.</p>';
             if ( ! empty( $locations ) ) {
                 $html .= '<textarea rows="10" cols="60" class="easymap-textarea-importexport" readonly>';
-                $html .= @ base64_encode( wp_json_encode( $locations ) );
+                $html .= esc_textarea( base64_encode( wp_json_encode( $locations ) ) );
                 $html .= '</textarea>';
             } else {
                 // Nothing to export
@@ -1287,46 +1166,7 @@ class EasyMap {
                      esc_html__( 'You can also save it to a .csv file and open it in your spreadsheet application', 'easymap' ) . '.</p>';
             if ( ! empty( $locations ) ) {
                 $html .= '<div class="easymap-copytext-export"><pre>';
-                ob_start();
-                $fp = @ fopen('php://output', 'w');
-                @ fputcsv( $fp, array( 'ID',
-                                     'Alias',
-                                     'Name',
-                                     'Street address',
-                                     'Street number',
-                                     'City',
-                                     'State',
-                                     'Zip',
-                                     'Phone',
-                                     'E-mail',
-                                     'Website',
-                                     'Pos LAT',
-                                     'Pos LONG',
-                                     'Active',
-                                     'Description' ), ',', '"' );
-                foreach( $locations as $k => $v ) {
-                    $html_csv =
-                        array( $v['id'],
-                               $v['al'],
-                               $this->easymap_admin_export_esc_csv( $v['na'] ),
-                               $this->easymap_admin_export_esc_csv( $v['sa'] ),
-                               $v['sn'],
-                               $this->easymap_admin_export_esc_csv( $v['ci'] ),
-                               $this->easymap_admin_export_esc_csv( $v['st'] ),
-                               $v['pc'],
-                               $v['ph'],
-                               $v['em'],
-                               $v['ws'],
-                               $v['la'],
-                               $v['lo'],
-                               (int) $v['ac'],
-                               esc_html( $this->easymap_admin_export_esc_csv( $v['no'] ) ),
-                             );
-                    @ fputcsv( $fp, $html_csv, ',', '"' );
-                }
-                @ fclose( $fp );
-                $html .= ob_get_contents();
-                ob_end_clean();
+                $html .= esc_html( $this->easymap_export_csv( $locations ) );
                 $html .= '</pre></div>';
             } else {
                 // Nothing to export
@@ -1336,25 +1176,11 @@ class EasyMap {
             }
             $html .= '</div>';//easymap-locations-export-csv
             $html .= '<div id="easymap-export-config" class="easymap-tab-content easymap-is-hidden">';
-            $query = $wpdb->get_results( 'SELECT * FROM ' . $wpdb->get_blog_prefix() .
-                                         'options WHERE option_name LIKE "' . EASYMAP_DEFAULT_PREFIX . '%" ' .
-                                         ' AND option_name <> "' . EASYMAP_DEFAULT_PREFIX . '-location-list" '.
-                                         'ORDER BY option_id', ARRAY_A );
-            if ( ! is_array( $query ) || ! is_array( $query[0] ) || empty( $query[0] ) ) {
-                $html .= '<div class="easymap-error">' .
-                         esc_html__( 'Unable to fetch plugin configuration from the WordPress database', 'easymap' ) .
-                         '</div>';
-            } else {
-                $html .= esc_html__( 'Copy and paste this Base64 data into another EasyMap installation', 'easymap' );
-                // Show notice about locations not being included
-                $html .= '<p>' . esc_html__( 'Please note that locations are not included in this export', 'easymap' ) . '.</p>';
-                // Add our "signature", just for basic import validation
-                $query[] = array( 'easymap' => $this->easymap_plugin_version );
-                $html .= '<textarea rows="10" cols="60" class="easymap-textarea-importexport" readonly>';
-                $html .= @ base64_encode( wp_json_encode( $query ) );
-                $html .= '</textarea>';
-            }
-            //EASYMAP_DEFAULT_PREFIX
+            $html .= esc_html__( 'Copy and paste this Base64 data into another EasyMap installation', 'easymap' );
+            $html .= '<p>' . esc_html__( 'Locations and Google API keys are excluded from this export', 'easymap' ) . '</p>';
+            $html .= '<textarea rows="10" cols="60" class="easymap-textarea-importexport" readonly>';
+            $html .= esc_textarea( base64_encode( wp_json_encode( $this->easymap_export_config() ) ) );
+            $html .= '</textarea>';
             $html .= '</div>';//easymap-export-config
             $html .= '</div>';//easymap-config-header
             $html .= '</div>';//tab-content
@@ -1362,359 +1188,206 @@ class EasyMap {
         //
         echo wp_kses_post( $tab_header . $html );
     }
-    /**
-     * Import data.
-     *
-     * Allows import of locations from CSV or JSON, and import of configuration from JSON.
-     *
-     * @since  1.0.0
-     */
-    public function easymap_admin_import() {
-        if ( ! is_admin( ) || ! is_user_logged_in() || ! current_user_can( 'administrator' ) )  {
+    protected function easymap_import_json( string $input ) : array {
+        $decoded = base64_decode( trim( $input ), true );
+        if ( false === $decoded ) {
+            return array();
+        }
+        $data = json_decode( $decoded, true, 10 );
+        return( is_array( $data ) ? $data : array() );
+    }
+
+    protected function easymap_import_csv( string $input ) : array {
+        if ( '' === trim( $input ) ) {
+            return array();
+        }
+        $input = preg_replace( '/^\xEF\xBB\xBF/', '', $input );
+        $csv = new \SplTempFileObject( -1 );
+        $csv->setCsvControl( ',', '"', '\\' );
+        $csv->fwrite( $input );
+        $csv->rewind();
+        $headers = $this->easymap_csv_columns();
+        $columns = array_keys( $headers );
+        $headers = array_values( $headers );
+        $data = array();
+        while ( ! $csv->eof() && count( $data ) <= 200 ) {
+            $row = $csv->fgetcsv();
+            if ( false === $row || [null] === $row || $headers === $row ) {
+                continue;
+            }
+            if ( count( $row ) !== count( $columns ) ) {
+                return array();
+            }
+            $row = array_combine( $columns, $row );
+            foreach ( ['al', 'na', 'sa', 'sn', 'ci', 'st', 'pc', 'ph', 'em', 'ws', 'no'] as $key ) {
+                $row[$key] = $this->easymap_csv_text( $row[$key], false );
+            }
+            $data[] = $row;
+        }
+        return( $data );
+    }
+
+    protected function easymap_import_locations( array $rows, bool $replace ) : array {
+        if ( count( $rows ) > 200 ) {
+            return [0, __( 'The specified import data contains more than 200 locations', 'easymap' )];
+        }
+        $locations = array();
+        foreach ( $rows as $row ) {
+            $location = is_array( $row ) ? $this->easymap_clean_location( $row ) : false;
+            if ( false === $location || ( ! empty( $row['id'] ) && 0 === $location['id'] ) ) {
+                return [0, __( 'Invalid location data', 'easymap' )];
+            }
+            if ( '' !== $location['na'] ) {
+                $locations[] = $location;
+            }
+        }
+        if ( empty( $locations ) ) {
+            return [0, __( 'No locations with "Name" found in import data', 'easymap' )];
+        }
+
+        $list = $replace ? $this->easymap_load_locations() : $this->easymap_location_list;
+        $available = array_keys( array_filter( $list, static function ( array $location ) {
+            return( '' === $location['na'] );
+        } ) );
+        if ( empty( $available ) ) {
+            return [0, __( 'No empty location slots to use for import', 'easymap' )];
+        }
+        if ( $replace ) {
+            $ids = array_filter( array_column( $locations, 'id' ) );
+            if ( count( $ids ) !== count( array_unique( $ids ) ) ) {
+                return [0, __( 'Invalid location data', 'easymap' )];
+            }
+            $available = array_diff( $available, $ids );
+        }
+
+        $count = 0;
+        foreach ( $locations as $location ) {
+            $id = $replace ? $location['id'] : 0;
+            if ( ! $id ) {
+                $id = array_shift( $available );
+            }
+            if ( ! $id ) {
+                break;
+            }
+            $location['id'] = $id;
+            $list[$id] = $location;
+            $count++;
+        }
+        $data = wp_json_encode( $list );
+        if ( ! is_string( $data ) || ( ! update_option( 'easymap-location-list', $data ) && get_option( 'easymap-location-list' ) !== $data ) ) {
+            return [0, __( 'Unable to save imported data', 'easymap' )];
+        }
+        $this->easymap_location_list = $list;
+        return [$count, ''];
+    }
+
+    protected function easymap_import_config( array $rows ) : array {
+        $options = easymap_options();
+        $values = array();
+        $has_version = false;
+        foreach ( $rows as $row ) {
+            if ( is_array( $row ) && isset( $row['easymap'] ) && is_string( $row['easymap'] ) && '' !== $row['easymap'] ) {
+                $has_version = true;
+                continue;
+            }
+            $name = $row['option_name'] ?? '';
+            if ( ! is_string( $name ) ) {
+                return [0, __( 'Invalid configuration data', 'easymap' )];
+            }
+            if ( in_array( $name, ['easymap-start-zoom', 'easymap-google-default-marker-color'], true ) ||
+                 in_array( $options[$name] ?? '', ['key', 'tab'], true ) ) {
+                continue;
+            }
+            if ( ! isset( $options[$name], $row['option_value'] ) || isset( $values[$name] ) ) {
+                return [0, __( 'Invalid configuration data', 'easymap' )];
+            }
+            $value = $this->easymap_validate_setting( $row['option_value'], $options[$name] );
+            if ( false === $value ) {
+                return [0, __( 'Invalid configuration data', 'easymap' )];
+            }
+            $values[$name] = $value;
+        }
+        if ( ! $has_version || empty( $values ) ) {
+            return [0, __( 'The specified import data does not seem to contain an exported configuration', 'easymap' )];
+        }
+        $previous = array();
+        foreach ( $values as $name => $value ) {
+            $old = get_option( $name );
+            if ( $old === $value ) {
+                continue;
+            }
+            if ( ! update_option( $name, $value ) && get_option( $name ) !== $value ) {
+                foreach ( $previous as $saved_name => $saved_value ) {
+                    if ( get_option( $saved_name ) !== $values[$saved_name] ) {
+                        continue;
+                    }
+                    if ( false === $saved_value ) {
+                        delete_option( $saved_name );
+                    } else {
+                        update_option( $saved_name, $saved_value );
+                    }
+                }
+                return [0, __( 'Unable to save imported data', 'easymap' )];
+            }
+            $previous[$name] = $old;
+        }
+        return [count( $values ), ''];
+    }
+
+    public function easymap_process_import() {
+        if ( ! is_admin() || ! current_user_can( 'administrator' ) || ! current_user_can( 'manage_options' ) ) {
             return;
         }
-        // Get ourselves a proper URL
-        if ( empty( $_POST['easymap-form-tab'] ) ) {
-            $easymap_form_tab = '';
+        if ( 'post' !== sanitize_key( wp_unslash( $_SERVER['REQUEST_METHOD'] ?? '' ) ) ) {
+            return;
+        }
+        check_admin_referer( 'easymap-import' );
+
+        $tabs = array(
+            'easymap-locations-import-json' => ['easymapjsondoimport', 'easymap-jsonimportdata', 'easymap-locations-import-json-replace'],
+            'easymap-locations-import-csv'  => ['easymapcsvdoimport', 'easymap-csvimportdata', 'easymap-locations-import-csv-replace'],
+            'easymap-import-config'         => ['easymapcfgdoimport', 'easymap-jsonimportconfig', ''],
+        );
+        $tab = isset( $_POST['easymap-form-tab'] ) && is_string( $_POST['easymap-form-tab'] ) ? sanitize_key( wp_unslash( $_POST['easymap-form-tab'] ) ) : '';
+        if ( isset( $tabs[$tab] ) ) {
+            $this->easymap_import_tab = $tab;
+        }
+        [$submit, $field, $replace_field] = $tabs[$this->easymap_import_tab];
+        if ( ! isset( $_POST[$submit] ) ) {
+            return;
+        }
+
+        // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Parsed before validation.
+        $input = isset( $_POST[$field] ) && is_string( $_POST[$field] ) ? wp_unslash( $_POST[$field] ) : '';
+        $is_csv = 'easymap-locations-import-csv' === $this->easymap_import_tab;
+        $is_config = 'easymap-import-config' === $this->easymap_import_tab;
+        $rows = $is_csv ? $this->easymap_import_csv( $input ) : $this->easymap_import_json( $input );
+        if ( empty( $rows ) ) {
+            $error = $is_csv ? __( 'Please enter valid CSV encoded data', 'easymap' ) : __( 'Please enter valid Base64 encoded JSON data', 'easymap' );
+        } elseif ( $is_config ) {
+            [$count, $error] = $this->easymap_import_config( $rows );
         } else {
-            $easymap_form_tab = sanitize_key( $_POST['easymap-form-tab'] );
+            $replace = 'replace' === sanitize_key( wp_unslash( $_POST[$replace_field] ?? '' ) );
+            [$count, $error] = $this->easymap_import_locations( $rows, $replace );
         }
-        switch( $easymap_form_tab ) {
-            case 'easymap-locations-import-csv':
-            case 'easymap-import-config':
-                $url_addon = $_POST['easymap-form-tab'];
-                break;
-            default:
-                $url_addon = 'easymap-locations-import-json';
-                break;
-        } // switch
-        // Handle submit
-        $skipped_options = '';
-        $form_error = false;
-        $form_error_message = '';
-        $partial_form_message = '';
-        $import_count = 0;
-        switch( $url_addon ) {
-            case 'easymap-locations-import-json':
-                if ( ! empty( $_POST['easymapjsondoimport'] ) ) {
-                    if ( ! empty( $_POST['easymap-jsonimportdata'] ) ) {
-                        $easymap_json_importdata = sanitize_text_field( trim( $_POST['easymap-jsonimportdata'] ) );
-                    } else {
-                        $easymap_json_importdata = '';
-                    }
-                    // Simple Base64 validation
-                    if ( empty( $easymap_json_importdata ) || base64_encode( base64_decode( $easymap_json_importdata ) ) != $easymap_json_importdata ) {
-                        $form_error_message = __( 'Please enter a valid Base64 encoded string', 'easymap' );
-                    } else {
-                        // Try json_decode() and validation
-                        $json_error = false;
-                        $json_data = @ json_decode( base64_decode( $easymap_json_importdata ), true, 10 );
-                        if ( ! is_array( $json_data ) || empty( $json_data ) || json_last_error() != 0 ) {
-                            if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-                                error_log( basename(__FILE__) . ' (' . __FUNCTION__ . '): json_last_error=' .json_last_error.', json_last_error_msg "' . json_last_error_msg() .'"' );
-                            }
-                            $form_error_message = __( 'The specified import data does not seem to contain any locations', 'easymap' );
-                        } elseif ( count( $json_data ) > 200 ) {
-                            $form_error_message = __( 'The specified import data contains more than 200 locations', 'easymap' );
-                        } else {
-                            $json_error = true;
-                            foreach( $json_data as $k => $v ) {
-                                if ( ! empty( $v['na'] ) ) {
-                                    $json_error = false;
-                                    break;
-                                }
-                            }// foreach
-                            if ( $json_error ) {
-                                $form_error_message = __( 'No locations with "Name" found in import data', 'easymap' );
-                            } else {
-                                if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-                                    error_log( basename(__FILE__) . ' (' . __FUNCTION__ . '): IMPORT' . "\n" . var_export( $json_data, true ) );
-                                }
-                                // Do import
-                            }
-                        }
-                        // Do import
-                        if ( empty( $form_error_message ) ) {
-                            // Replace existing
-                            if ( ! empty( $_POST['easymap-locations-import-json-replace'] ) ) {
-                                $is_replace = true;
-                                $ainit = array();
-                                $brec = $this->easymap_init_location( false );
-                                for ( $i = 1; $i < 201; $i++ ) {
-                                    $brec['id'] = $i;
-                                    $ainit[$i] = $brec;
-                                }
-                                $this->easymap_location_list = $ainit;
-                            } else {
-                                $is_replace = false;
-                            }
-                            // Find first empty slot
-                            $empty_slot = -1;
-                            foreach ( $this->easymap_location_list as $k => $v ) {
-                                if ( empty( $v['na'] ) ) {
-                                    $empty_slot = $k;
-                                    break;
-                                }
-                            }
-                            if ( $empty_slot == -1 ) {
-                                // No empty slots (can only happen if we don't choose to replace)
-                                $form_error_message = __( 'No empty location slots to use for import', 'easymap' );
-                            } else {
-                                // Go on ..
-                                foreach( $json_data as $k => $v ) {
-                                    if ( ! empty( $v['na'] ) ) {
-                                        $brec = $this->easymap_init_location( false );
-                                        if ( $is_replace && ! empty( $v['id'] ) && is_numeric( $v['id'] ) && $v['id'] < 201 ) {
-                                            $used_slot = $brec['id'] = $v['id'];
-                                        } else {
-                                            $used_slot = $brec['id'] = $empty_slot;
-                                        }
-                                        $brec['na'] = $this->Utility->x_substr( sanitize_text_field( trim( $v['na'] ) ), 0, 100 );
-                                        if ( ! empty( $v['al'] ) ) $brec['al'] = $this->Utility->x_substr( sanitize_text_field( trim( $v['al'] ) ), 0,  64 );
-                                        if ( ! empty( $v['co'] ) ) $brec['co'] = $this->Utility->x_substr( sanitize_text_field( trim( $v['co'] ) ), 0,   7 );
-                                        if ( ! empty( $v['sa'] ) ) $brec['sa'] = $this->Utility->x_substr( sanitize_text_field( trim( $v['sa'] ) ), 0, 100 );
-                                        if ( ! empty( $v['sn'] ) ) $brec['sn'] = $this->Utility->x_substr( sanitize_text_field( trim( $v['sn'] ) ), 0,  20 );
-                                        if ( ! empty( $v['ci'] ) ) $brec['ci'] = $this->Utility->x_substr( sanitize_text_field( trim( $v['ci'] ) ), 0, 100 );
-                                        if ( ! empty( $v['st'] ) ) $brec['st'] = $this->Utility->x_substr( sanitize_text_field( trim( $v['st'] ) ), 0, 100 );
-                                        if ( ! empty( $v['pc'] ) ) $brec['pc'] = $this->Utility->x_substr( sanitize_text_field( trim( $v['pc'] ) ), 0, 100 );
-                                        if ( ! empty( $v['ph'] ) ) $brec['ph'] = $this->Utility->x_substr( sanitize_text_field( trim( $v['ph'] ) ), 0, 100 );
-                                        if ( ! empty( $v['em'] ) ) $brec['em'] = $this->Utility->x_substr( sanitize_text_field( trim( $v['em'] ) ), 0, 100 );
-                                        if ( ! empty( $v['ws'] ) ) $brec['ws'] = $this->Utility->x_substr( sanitize_text_field( trim( $v['ws'] ) ), 0, 100 );
-                                        if ( ! empty( $v['no'] ) ) $brec['no'] = $this->Utility->x_substr( wp_kses_post( trim( $v['no'] ) ), 0, 1024 );
-                                        if ( ! empty( $v['la'] ) ) $brec['la'] = $this->Utility->x_substr( sanitize_text_field( trim( $v['la'] ) ), 0,  32 );
-                                        if ( ! empty( $v['lo'] ) ) $brec['lo'] = $this->Utility->x_substr( sanitize_text_field( trim( $v['lo'] ) ), 0,  32 );
-                                        if ( ! empty( $v['ma'] ) ) $brec['ma'] = $v['ma'];
-                                        if ( ! empty( $v['ac'] ) ) $brec['ac'] = $v['ac'];
-                                        //Copy to actual list
-                                        $this->easymap_location_list[$used_slot] = $brec;
-                                        $import_count++;
-                                        //Find next available slot
-                                        $empty_slot = -1;
-                                        foreach ( $this->easymap_location_list as $ok => $ov ) {
-                                            if ( empty( $ov['na'] ) ) {
-                                                $empty_slot = $ok;
-                                                break;
-                                            }
-                                        }
-                                        if ( $empty_slot < 1 ) {
-                                            // Not a fatal error, but we abort here
-                                            $partial_form_message = __( 'No more empty location slots, all locations were not imported', 'easymap' );
-                                            break;
-                                        }
-                                    }
-                                }// REMOVE foreach
-                            }
-                        }// import
-                    }
-                }
-                break;
-            case 'easymap-locations-import-csv':
-                if ( ! empty( $_POST['easymapcsvdoimport'] ) ) {
-                    $csv_data_error = true;
-                    if ( ! isset( $_POST['easymap-csvimportdata'] ) ) {
-                        $easymap_csv_importdata = '';
-                    } else {
-                        $easymap_csv_importdata = $this->Utility->x_stripslashes( $_POST['easymap-csvimportdata'] );
-                    }
-                    $csv_data = array();
-                    // Make sure we have data
-                    if ( ! empty( $easymap_csv_importdata ) ) {
-                        // Read CSV, this is not reliable IMHO
-                        $fp = @ fopen( 'php://memory', 'rb+' );
-                        if ( $fp !== false ) {
-                            if ( @ fwrite( $fp, $easymap_csv_importdata ) !== false ) {
-                                if ( @ fseek( $fp, 0, SEEK_SET ) === 0 ) {
-                                    do {
-                                        $data = @ fgetcsv( $fp, 2048, ',', '"' );
-                                        if ( is_array( $data ) && count( $data ) == 15 ) {
-                                            // We're quite strict with the format
-                                            if ( isset( $data[0] ) && is_numeric( $data[0] ) ) {
-                                                $csv_data[] = $data;
-                                            }
-                                        }
-                                    } while ( $data !== null && $data !== false );
-                                }
-                            }
-                            @ fclose( $fp );
-                        }
-                    }
-                    // Process final result
-                    if ( count( $csv_data ) == 0 ) {
-                        $form_error_message = __( 'Please enter valid CSV encoded data', 'easymap' );
-                    } else {
-                        // Replace existing
-                        if ( ! empty( $_POST['easymap-locations-import-csv-replace'] ) ) {
-                            $is_replace = true;
-                            $ainit = array();
-                            $brec = $this->easymap_init_location( false );
-                            for ( $i = 1; $i < 201; $i++ ) {
-                                $brec['id'] = $i;
-                                $ainit[$i] = $brec;
-                            }
-                            $this->easymap_location_list = $ainit;
-                        } else {
-                            $is_replace = false;
-                        }
-                        // Find first empty slot
-                        $empty_slot = -1;
-                        foreach ( $this->easymap_location_list as $k => $v ) {
-                            if ( empty( $v['na'] ) ) {
-                                $empty_slot = $k;
-                                break;
-                            }
-                        }
-                        if ( $empty_slot == -1 ) {
-                            // No empty slots (can only happen if we don't choose to replace)
-                            $form_error_message = __( 'No empty location slots to use for import', 'easymap' );
-                        } else {
-                            // Go on ..
-                            foreach( $csv_data as $k => $v ) {
-                                if ( ! empty( $v[0] ) ) {
-                                    $brec = $this->easymap_init_location( false );
-                                    if ( $is_replace && $v[0] < 201 ) {
-                                        // Use ID "as is"
-                                        $used_slot = $brec['id'] = $v[0];
-                                    } else {
-                                        $used_slot = $brec['id'] = $empty_slot;
-                                    }
-                                    $brec['al'] = $this->Utility->x_substr( sanitize_text_field( trim( $v[1] ) ), 0,  64 );
-                                    $brec['na'] = $this->Utility->x_substr( sanitize_text_field( trim( $v[2] ) ), 0, 100 );
-                                    $brec['sa'] = $this->Utility->x_substr( sanitize_text_field( trim( $v[3] ) ), 0, 100 );
-                                    $brec['sn'] = $this->Utility->x_substr( sanitize_text_field( trim( $v[4] ) ), 0,  20 );
-                                    $brec['ci'] = $this->Utility->x_substr( sanitize_text_field( trim( $v[5] ) ), 0, 100 );
-                                    $brec['st'] = $this->Utility->x_substr( sanitize_text_field( trim( $v[6] ) ), 0, 100 );
-                                    $brec['pc'] = $this->Utility->x_substr( sanitize_text_field( trim( $v[7] ) ), 0, 100 );
-                                    $brec['ph'] = $this->Utility->x_substr( sanitize_text_field( trim( $v[8] ) ), 0, 100 );
-                                    $brec['em'] = $this->Utility->x_substr( sanitize_text_field( trim( $v[9] ) ), 0, 100 );
-                                    $brec['ws'] = $this->Utility->x_substr( sanitize_text_field( trim( $v[10] ) ), 0, 100 );
-                                    $brec['la'] = $this->Utility->x_substr( sanitize_text_field( trim( $v[11] ) ), 0,  32 );
-                                    $brec['lo'] = $this->Utility->x_substr( sanitize_text_field( trim( $v[12] ) ), 0,  32 );
-                                    $brec['ac'] = (int)$v[13];
-                                    $brec['no'] = $this->Utility->x_substr( wp_kses_post( trim( $v[14] ) ), 0, 1024 );
-                                    //Copy to actual list
-                                    $this->easymap_location_list[$used_slot] = $brec;
-                                    $import_count++;
-                                    //Find next available slot
-                                    $empty_slot = -1;
-                                    foreach ( $this->easymap_location_list as $ok => $ov ) {
-                                        if ( empty( $ov['na'] ) ) {
-                                            $empty_slot = $ok;
-                                            break;
-                                        }
-                                    }
-                                    if ( $empty_slot < 1 ) {
-                                        // Not a fatal error, but we abort here
-                                        $partial_form_message = __( 'No more empty location slots, all locations were not imported', 'easymap' );
-                                        break;
-                                    }
-                                }
-                            }// foreach
-                        }
-                    }
-                }
-                break;
-            case 'easymap-import-config':
-                if ( ! empty( $_POST['easymapcfgdoimport'] ) ) {
-                    if ( ! empty( $_POST['easymap-jsonimportconfig'] ) ) {
-                        $easymap_json_importconfig = sanitize_text_field( $_POST['easymap-jsonimportconfig'] );
-                    } else {
-                        $easymap_json_importconfig = '';
-                    }
-                    // Simple Base64 validation
-                    if ( empty( $easymap_json_importconfig ) || base64_encode( base64_decode( $easymap_json_importconfig ) ) != $easymap_json_importconfig ) {
-                        $form_error_message = __( 'Please enter a valid Base64 encoded string', 'easymap' );
-                    } else {
-                        // Try json_decode() and validation
-                        $json_error = false;
-                        $json_data = @ json_decode( base64_decode( $easymap_json_importconfig ), true, 10 );
-                        if ( ! is_array( $json_data ) || empty( $json_data ) || json_last_error() != 0 ) {
-                            if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-                                error_log( basename(__FILE__) . ' (' . __FUNCTION__ . '): json_last_error=' .json_last_error.', json_last_error_msg "' . json_last_error_msg() .'"' );
-                            }
-                            $form_error_message = __( 'The specified import data does not seem to contain an exported configuration', 'easymap' );
-                        } else {
-                            $found_signature = false;
-                            foreach( $json_data as $k => $v ) {
-                                if ( is_array( $v ) && ! empty( $v[EASYMAP_PLUGINNAME_SLUG] ) ) {
-                                    // We don't do any more validation than this at this point
-                                    $found_signature = true;
-                                }
-                            }
-                            if ( ! $found_signature ) {
-                                if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-                                    error_log( basename(__FILE__) . ' (' . __FUNCTION__ . '): json data doest not contain "' . EASYMAP_PLUGINNAME_SLUG . '"' );
-                                    error_log( print_r( $json_data, true ) );
-                                }
-                                $form_error_message = __( 'The specified import data does not seem to contain an exported configuration', 'easymap' );
-                            }
-                        }
-                        // Do import
-                        if ( empty( $form_error_message ) ) {
-                            foreach( $json_data as $k => $v ) {
-                                if ( is_array( $v ) && empty( $v[EASYMAP_PLUGINNAME_SLUG] ) ) {
-                                    $option = array();
-                                    foreach( $v as $cfg_option => $cfg_value ) {
-                                        $option[$cfg_option] = $cfg_value;
-                                    }
-                                    if ( empty( $option['option_name'] ) || ! isset( $option['option_value'] ) || $this->Utility->x_strpos( $option['option_name'], EASYMAP_PLUGINNAME_SLUG . '-' ) === false ) {
-                                        if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-                                            error_log( basename(__FILE__) . ' (' . __FUNCTION__ . '): Skipped unknown option "' . $option['option_name'] . '"' );
-                                            error_log( print_r( $json_data, true ) );
-                                        }
-                                        if ( empty( $form_error_message ) ) {
-                                            $form_error_message = __( 'One or more unrecognized options were ignored', 'easymap' );
-                                        }
-                                        $skipped_options .= esc_html( $option['option_name'] ) . '<br/>';
-                                    } elseif ( $option['option_name'] != EASYMAP_PLUGINNAME_SLUG . '-form-tab' ) {
-                                        update_option( $option['option_name'], $option['option_value'] );
-                                        $import_count++;
-                                    }
-                                }
-                            }
+        if ( '' !== $error ) {
+            $this->easymap_import_notice = '<div class="notice notice-error"><p>' . esc_html( $error ) . '</p></div>';
+            return;
+        }
 
-                        }// import
-                    }
-                }
-                break;
-        }// switch
+        $message = $is_config ? __( 'configuration setting(s) imported', 'easymap' ) : __( 'location(s) imported', 'easymap' );
+        $this->easymap_import_notice = '<div class="notice notice-success"><p>' . (int)$count . ' ' . esc_html( $message ) . '</p></div>';
+        if ( ! $is_config && $count < count( array_filter( array_column( $rows, 'na' ) ) ) ) {
+            $this->easymap_import_notice .= '<div class="notice notice-info"><p>' . esc_html__( 'No more empty location slots, all locations were not imported', 'easymap' ) . '</p></div>';
+        }
+    }
 
-        // Possibly format error message
-        if ( ! empty( $form_error_message )  ) {
-            $form_error_message = '<div class="notice notice-error is-dismissible"><p><strong>'.
-                                  esc_html( $form_error_message ) .
-                                  ( ! empty( $skipped_options ) ? '<p>' . $skipped_options . '</p>' : '' ) .
-                                  '</strong></p></div>';
-        } elseif ( $import_count > 0 ) {
-            // Finalize import
-            switch( $url_addon ) {
-                case 'easymap-locations-import-json':
-                    $form_error_message = '<div class="notice notice-info is-dismissible"><p><strong>'.
-                                          (int)$import_count . ' ' . esc_html__( 'location(s) imported', 'easymap' ) .
-                                          '</strong></p></div>';
-                    update_option( 'easymap-location-list', wp_json_encode( $this->easymap_location_list ) );
-                    break;
-                case 'easymap-locations-import-csv':
-                    $form_error_message = '<div class="notice notice-info is-dismissible"><p><strong>'.
-                                          (int)$import_count . ' ' . esc_html__( 'location(s) imported', 'easymap' ) .
-                                          '</strong></p></div>';
-                    update_option( 'easymap-location-list', wp_json_encode( $this->easymap_location_list ) );
-                    break;
-                case 'easymap-import-config':
-                    $form_error_message = '<div class="notice notice-info is-dismissible"><p><strong>'.
-                                          (int)$import_count . ' ' . esc_html__( 'configuration setting(s) imported', 'easymap' ) .
-                                          '</strong></p></div>';
-                    break;
-            }// switch
+    public function easymap_admin_import() {
+        if ( ! is_admin() || ! current_user_can( 'administrator' ) || ! current_user_can( 'manage_options' ) ) {
+            return;
         }
-        if ( ! empty( $partial_form_message ) ) {
-            $form_error_message = '<div class="notice notice-info is-dismissible"><p><strong>'.
-                                  esc_html( $partial_form_message ) .
-                                  '</strong></p></div>' .
-                                  $form_error_message;
-        }
-        //
-        echo '<div class="wrap">' . wp_kses_post( $form_error_message );
-        echo '<h1>' . $this->easymap_make_icon_html( 'appicon' ) . '&nbsp;&nbsp;' . esc_html( 'EasyMap' ) .
+        echo '<div class="wrap">' . wp_kses_post( $this->easymap_import_notice );
+        echo '<h1>' . wp_kses_post( $this->easymap_make_icon_html( 'appicon' ) ) . '&nbsp;&nbsp;' . esc_html( 'EasyMap' ) .
              ': <small>' . esc_html__( 'Import', 'easymap' ) . '</small></h1>';
         echo '<p>' . esc_html__( 'Import data', 'easymap' ) . '</p>';
         echo '<nav class="nav-tab-wrapper">';
@@ -1723,8 +1396,9 @@ class EasyMap {
         echo '<a data-toggle="easymap-import-config" href="#easymap-import-config" class="easymap-tab nav-tab">' . esc_html__( 'Configuration', 'easymap' ) . ', JSON</a>';
         echo '</nav>';
 
-        echo '<form method="post" action="' . admin_url( 'admin.php' ) . '?page=easymap-import" id="easymap-tab-form">';
-        echo '<input type="hidden" name="easymap-form-tab" id="easymap-form-tab" value="' . esc_attr( $url_addon ) . '" />';
+        echo '<form method="post" action="' . esc_url( admin_url( 'admin.php?page=easymap-import' ) ) . '" id="easymap-tab-form">';
+        wp_nonce_field( 'easymap-import' );
+        echo '<input type="hidden" name="easymap-form-tab" id="easymap-form-tab" value="' . esc_attr( $this->easymap_import_tab ) . '" />';
         echo '<div class="tab-content">';
         echo '<div class="easymap-config-header">';
         echo '<div id="easymap-locations-import-json" class="easymap-tab-content easymap-is-hidden">';
@@ -1758,7 +1432,7 @@ class EasyMap {
         submit_button( esc_html__( 'Import', 'easymap'), 'primary', 'easymapcsvdoimport' );
         echo '</div>';//easymap-locations-export-csv
         echo '<div id="easymap-import-config" class="easymap-tab-content easymap-is-hidden">';
-        echo esc_html__( 'This will replace plugin configuration data except for locations', 'easymap' ) . '.';
+        echo esc_html__( 'This will replace plugin settings. Locations and Google API keys are unchanged', 'easymap' ) . '.';
         echo '<textarea rows="10" cols="60" style="margin-top:25px;" class="easymap-textarea-importexport" name="easymap-jsonimportconfig"></textarea>';
         echo '<p class="description">' . esc_html__( 'Paste previously exported Base64 configuration data into this field', 'easymap' ) . '.</p>';
         submit_button( esc_html__( 'Import', 'easymap' ), 'primary', 'easymapcfgdoimport' );
@@ -1795,223 +1469,109 @@ class EasyMap {
         echo '.wp-list-table .column-active { width:100px; }';
         echo '</style>';
     }
+    protected function easymap_location_fields() : array {
+        check_admin_referer( 'easymap-location-edit', 'easymap_nonce' );
+        $fields = [
+            'al' => 'alias', 'na' => 'name', 'sa' => 'address', 'sn' => 'number',
+            'ci' => 'city', 'st' => 'state', 'pc' => 'zip', 'ph' => 'phone', 'em' => 'email',
+            'ws' => 'website', 'no' => 'description', 'la' => 'pos_lat', 'lo' => 'pos_long',
+        ];
+        $value = $this->easymap_init_location( false );
+        foreach ( $fields as $key => $name ) {
+            // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Validated on save and escaped on redisplay.
+            $value[$key] = isset( $_POST[$name] ) && is_string( $_POST[$name] ) ? wp_unslash( $_POST[$name] ) : '';
+        }
+        $value['ac'] = isset( $_POST['active'] ) && '1' === $_POST['active'];
+        return( $value );
+    }
+
+    protected function easymap_save_location( $location_id, array $form, int $override ) : string {
+        $location = $this->easymap_clean_location( $form );
+        if ( false === $location ) {
+            return( __( 'Enter valid latitude and longitude values', 'easymap' ) );
+        }
+        if ( $this->Utility->x_strlen( $location['na'] ) < 2 ) {
+            return( __( 'Location name must be two characters or more', 'easymap' ) );
+        }
+        if ( '' !== $location['al'] && ctype_digit( $location['al'][0] ) ) {
+            return( __( 'Location alias must not begin with a number (0-9)', 'easymap' ) );
+        }
+
+        $id = 'new' === $location_id ? $override : $location_id;
+        if ( ! $id || ( 'new' === $location_id && '' !== $this->easymap_location_list[$id]['na'] ) ) {
+            return( __( 'Invalid or unavailable location ID', 'easymap' ) );
+        }
+
+        $list = $this->easymap_location_list;
+        $location['id'] = $id;
+        $list[$id] = $location;
+        $data = wp_json_encode( $list );
+        if ( ! is_string( $data ) || ( ! update_option( 'easymap-location-list', $data ) && get_option( 'easymap-location-list' ) !== $data ) ) {
+            return( __( 'Unable to process location form data', 'easymap' ) );
+        }
+        $this->easymap_location_list = $list;
+        return( '' );
+    }
+
     public function easymap_admin_locations() {
-        if ( ! is_admin( ) || ! is_user_logged_in() || ! current_user_can( 'administrator' ) )  {
+        if ( ! is_admin() || ! current_user_can( 'administrator' ) || ! current_user_can( 'manage_options' ) ) {
             return;
         }
-        $show_locations = true;
-        // Check for request other than provider list
-        if ( empty ( $_REQUEST['cancel_location'] ) && empty( $_REQUEST['delete_location'] ) ) {
-            if ( ! empty( $_REQUEST['action'] ) && $_REQUEST['action'] == 'edit' && ! empty( $_REQUEST['location'] ) ) {
-                if ( is_numeric( $_REQUEST['location'] ) || $_REQUEST['location'] == 'new' ) {
-                    if ( is_numeric( $_REQUEST['location'] ) ) {
-                        $_REQUEST['location'] = (int)$_REQUEST['location'];
-                        if ( $_REQUEST['location'] > 0 && $_REQUEST['location'] < 201 ) {
-                            $show_locations = false;
-                        } else {
-                            echo '<div class="notice notice-error is-dismissible"><p>'.
-                                 esc_html__( 'Invalid location ID, must be 1-200', 'easymap' ) .
-                                 '</p>'.
-                                 '</div>';
-                            error_log( basename(__FILE__) . ' (' . __FUNCTION__ . '): Invalid location value ("' . $_REQUEST['location'] . '")' );
-                        }
-                    } else {
-                        // new or newsub
-                        $show_locations = false;
-                    }
-                    if ( ! $show_locations ) {
-                        $save_location = false;
-                        if ( ! empty( $_POST['submit_location'] ) ) {
-                            if ( ! empty( $_POST['easymap_nonce'] ) ) {
-                                if ( wp_verify_nonce( wp_unslash( $_POST['easymap_nonce'] ), 'easymap-location-edit') ) {
-                                    $form_validation = true;
-                                    $post_alias = ( empty( $_POST['alias'] ) ? '':$this->Utility->x_substr( trim( sanitize_text_field( $_POST['alias'] ) ), 0, 64 ) );
-                                    $post_name = ( empty( $_POST['name'] ) ? '':$this->Utility->x_stripslashes( $this->Utility->x_substr( trim( sanitize_text_field( $_POST['name'] ) ), 0, 100 ) ) );
-                                    $post_color = ( empty( $_POST['color'] ) ? '':$this->Utility->x_substr( trim( sanitize_text_field( $_POST['color'] ) ), 0, 7 ) );
-                                    //$post_description = ( empty( $_POST['description'] ) ? '':$this->Utility->x_stripslashes( $this->Utility->x_substr( sanitize_textarea_field( trim( $_POST['description'] ) ), 0, 1024 ) ) );
-                                    $post_description = ( empty( $_POST['description'] ) ? '':$this->Utility->x_stripslashes( $this->Utility->x_substr( trim( wp_kses_post( $_POST['description'] ) ), 0, 1024 ) ) );
-                                    $post_address = ( empty( $_POST['address'] ) ? '':$this->Utility->x_stripslashes( $this->Utility->x_substr( trim( sanitize_text_field( $_POST['address'] ) ), 0, 100 ) ) );
-                                    $post_number = ( empty( $_POST['number'] ) ? '':$this->Utility->x_stripslashes( $this->Utility->x_substr( trim( sanitize_text_field( $_POST['number'] ) ), 0, 20 ) ) );
-                                    $post_city = ( empty( $_POST['city'] ) ? '':$this->Utility->x_stripslashes( $this->Utility->x_substr( trim( sanitize_text_field( $_POST['city'] ) ), 0, 100 ) ) );
-                                    $post_state = ( empty( $_POST['state'] ) ? '':$this->Utility->x_stripslashes( $this->Utility->x_substr( trim( sanitize_text_field( $_POST['state'] ) ), 0, 100 ) ) );
-                                    $post_zip = ( empty( $_POST['zip'] ) ? '':$this->Utility->x_stripslashes( $this->Utility->x_substr( trim( sanitize_text_field( $_POST['zip'] ) ), 0, 100 ) ) );
-                                    $post_phone = ( empty( $_POST['phone'] ) ? '':$this->Utility->x_stripslashes( $this->Utility->x_substr( trim( sanitize_text_field( $_POST['phone'] ) ), 0, 100 ) ) );
-                                    $post_email = ( empty( $_POST['email'] ) ? '':$this->Utility->x_substr( trim( sanitize_text_field( $_POST['email'] ) ), 0, 100 ) );
-                                    $post_website = ( empty( $_POST['website'] ) ? '':$this->Utility->x_substr( trim( sanitize_text_field( $_POST['website'] ) ), 0, 100 ) );
-                                    $post_pos_lat = ( empty( $_POST['pos_lat'] ) ? '':$this->Utility->x_substr( trim( sanitize_text_field( $_POST['pos_lat'] ) ), 0, 32 ) );
-                                    $post_pos_long = ( empty( $_POST['pos_long'] ) ? '':$this->Utility->x_substr( trim( sanitize_text_field( $_POST['pos_long'] ) ), 0, 32 ) );
-                                    if ( $this->Utility->x_strlen( $post_name ) < 2 ) {
-                                        $form_validation = false;
-                                        echo '<div class="notice notice-error is-dismissible"><p>'.
-                                             esc_html__( 'Location name must be two characters or more', 'easymap' ) .
-                                             '</p>'.
-                                             '</div>';
-                                    }
-                                    if ( $form_validation ) {
-                                        if ( ! empty( $post_color ) && $this->Utility->x_strlen( $post_color ) !== 7 && $this->Utility->x_strlen( $post_color ) !== 3 ) {
-                                            $form_validation = false;
-                                            echo '<div class="notice notice-error is-dismissible"><p>'.
-                                                 esc_html__( 'Location color must be # followed by three or six hexadecimal digits (0-9a-f)', 'easymap' ) .
-                                                 '</p>'.
-                                                 '</div>';
-                                        }
-                                    }
-                                    if ( $form_validation ) {
-                                        if ( ! empty( $post_alias ) && ctype_digit( $post_alias[0] ) ) {
-                                            $form_validation = false;
-                                            echo '<div class="notice notice-error is-dismissible"><p>'.
-                                                 esc_html__( 'Location alias must not begin with a number (0-9)', 'easymap' ) .
-                                                 '</p>'.
-                                                 '</div>';
-                                        }
-                                    }
-                                    $location_override = 0;
-                                    if ( $form_validation ) {
-                                        if ( ! empty( $_POST['location-override'] ) ) {
-                                            $location_override = (int)sanitize_text_field( $_POST['location-override'] );
-                                            if ( $_REQUEST['location'] == 'new' ) {
-                                                if ( $location_override < 1 || $location_override > 200 ) {
-                                                    $form_validation = false;
-                                                    echo '<div class="notice notice-error is-dismissible"><p>'.
-                                                         esc_html__( 'Location ID must be 1-200', 'easymap' ) .
-                                                         '</p>'.
-                                                         '</div>';
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if ( $form_validation ) {
-                                        $pr = array();
-                                        if ( $location_override > 0 && $location_override < 201 ) {
-                                            $pr['id'] = $location_override;
-                                        } else {
-                                            $pr['id'] = (int)sanitize_key( $_REQUEST['location'] );
-                                        }
-                                        $pr['al'] = $post_alias;
-                                        $pr['na'] = $post_name;
-                                        //$pr['co'] = $post_color;
-                                        $pr['co'] = '';
-                                        $pr['ma'] = '';
-                                        $pr['ac'] = ( ! empty( $_POST['active'] ) );
-                                        $pr['no'] = $post_description;
-                                        $pr['sa'] = $post_address;
-                                        $pr['sn'] = $post_number;
-                                        $pr['ci'] = $post_city;
-                                        $pr['st'] = $post_state;
-                                        $pr['pc'] = $post_zip;
-                                        $pr['ph'] = $post_phone;
-                                        $pr['em'] = $post_email;
-                                        $pr['ws'] = $post_website;
-                                        $pr['la'] = $post_pos_lat;
-                                        $pr['lo'] = $post_pos_long;
-                                        if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-                                            error_log( basename(__FILE__) . ' (' . __FUNCTION__ . '): Saving record:' . "\n" . print_r( $pr, true ) );
-                                        }
-                                        $this->easymap_location_list[ $pr['id'] ] = $pr;
-                                        unset( $this->easymap_location_list[ 'new' ] );
-                                        update_option( 'easymap-location-list', wp_json_encode( $this->easymap_location_list ) );
-                                        $show_locations = true;
-                                        echo '<div class="notice notice-success is-dismissible"><p>'.
-                                             esc_html__( 'Location saved', 'easymap' ) .
-                                             '</p>'.
-                                             '</div>';
-                                        unset( $_REQUEST['action'] );
-                                    }
-                                } else {
-                                    echo '<div class="notice notice-error is-dismissible"><p>'.
-                                         esc_html__( 'Unable to process location form data', 'easymap' ) .
-                                         '</p>'.
-                                         '</div>';
-                                }
-                            }
-                        }
-                        if ( ! $show_locations ) {
-                            // error_log( 'Not showing categories, action=edit' );
-                            $this->easymap_admin_location_edit( $_REQUEST['location'] );
-                        }
-                    }
-                }
-            }
-        } // ! cancel & ! delete
 
-        // Show location list, we are not editing
-        if ( $show_locations ) {
-            // Our table handler
-            require_once plugin_dir_path( __FILE__ ) . 'include/class_location_admin.inc.php';
-            // Get ourselves a proper URL
-            $action = admin_url( 'admin.php' ) . '?page=' . EASYMAP_LOCATION_LIST_PAGE_NAME;
-            echo '<div class="wrap">';
-            echo '<h1>' . $this->easymap_make_icon_html( 'appicon' ) . '&nbsp;&nbsp;' . esc_html( 'EasyMap' ) .
-                 ': <small>' . esc_html__( 'Locations', 'easymap' ) . '</small></h1>';
-            // Possibly handle delete before display of list
-            if ( ! empty( $_REQUEST['delete_location'] ) ) {
-                $delete_location = '';
-                $form_validation = true;
-                if ( ! wp_verify_nonce( $_REQUEST['easymap_nonce'], 'easymap-category-edit' ) ) {
-                    // Bad nonce
-                    error_log( basename(__FILE__) . ' (' . __FUNCTION__ . '): Invalid nonce for location deletion' );
-                    echo '<div class="notice notice-error is-dismissible"><p>'.
-                         esc_html__( 'Unable to process location form data', 'easymap' ) .
-                         '</p>'.
-                         '</div>';
-                    $form_validation = false;
+        // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- Read-only edit route.
+        $editing = isset( $_GET['action'] ) && 'edit' === $_GET['action'];
+        if ( $editing ) {
+            $saving = 'post' === sanitize_key( wp_unslash( $_SERVER['REQUEST_METHOD'] ?? '' ) ) && isset( $_POST['submit_location'] );
+            $form = $saving ? $this->easymap_location_fields() : null;
+            // phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- GET is read-only. IDs are validated below.
+            $location = wp_unslash( $saving ? ( $_POST['location'] ?? null ) : ( $_GET['location'] ?? null ) );
+            $id = 'new' === $location ? 'new' : $this->easymap_location_id( $location );
+            if ( ! $id ) {
+                echo '<div class="notice notice-error"><p>' . esc_html__( 'Invalid location ID, must be 1-200', 'easymap' ) . '</p></div>';
+            } elseif ( $saving ) {
+                // phpcs:ignore WordPress.Security.NonceVerification.Missing, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Verified with the form. Integer ID validation.
+                $override = $this->easymap_location_id( wp_unslash( $_POST['location-override'] ?? null ) );
+                $error = $this->easymap_save_location( $id, $form, $override );
+                if ( '' !== $error ) {
+                    echo '<div class="notice notice-error"><p>' . esc_html( $error ) . '</p></div>';
+                    $this->easymap_admin_location_edit( $id, $form, $override );
+                    return;
                 }
-                if ( $form_validation ) {
-                    $delete_location = sanitize_key( trim( $_REQUEST['delete_location'] ) );
-                    if ( ! is_numeric( $delete_location ) || (int)$delete_location < 1 || (int)$delete_location > 200 ) {
-                        // Bad location
-                        error_log( basename(__FILE__) . ' (' . __FUNCTION__ . '): Invalid location value to delete ("' . $delete_location . '")' );
-                        echo '<div class="notice notice-error is-dismissible"><p>'.
-                             esc_html__( 'Unable to process location form data', 'easymap' ) .
-                             '</p>'.
-                             '</div>';
-                        $form_validation = false;
-                    }
-                }
-                if ( $form_validation ) {
-                    // Successful, remove category and update WP option
-                    if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-                        error_log( basename(__FILE__) . ' (' . __FUNCTION__ . '): Deleting location ("' . $delete_location . '")' );
-                    }
-                    $pr = $this->easymap_init_location( false );
-                    $pr['id'] = (int)$delete_location;
-                    $this->easymap_location_list[ $pr['id'] ] = $pr;
-                    update_option( 'easymap-location-list', wp_json_encode( $this->easymap_location_list ) );
-                    echo '<div class="notice notice-success is-dismissible"><p>'.
-                         esc_html__( 'Location deleted', 'easymap' ) .
-                         '</p>'.
-                         '</div>';
-                    unset( $_REQUEST['action'] );
-                }
+                echo '<div class="notice notice-success"><p>' . esc_html__( 'Location saved', 'easymap' ) . '</p></div>';
+            } else {
+                $this->easymap_admin_location_edit( $id );
+                return;
             }
-
-            $location_list = Easymap_Location_List::getInstance( $this->easymap_icon_style,
-                                                                 $this->easymap_location_list,
-                                                                 $this->easymap_locale,
-                                                                 $this->Utility );
-            $location_list->prepare_items();// This must go before the search_box() call
-            echo $location_list->show_notifications(true);
-
-            echo '<form name="easymap-location-form" method="post" action="' . esc_url_raw( $action ) . '">';
-            if ( ! empty( $_REQUEST['orderby'] ) ) {
-                echo '<input type="hidden" name="orderby" value="' . esc_attr( sanitize_key( trim( $_REQUEST['orderby'] ) ) ) . '" />';
-            }
-            if ( ! empty( $_REQUEST['order'] ) ) {
-                echo '<input type="hidden" name="order" value="' . esc_attr( sanitize_key( trim( $_REQUEST['order'] ) ) ) . '" />';
-            }
-            if ( ! empty( $_REQUEST['s'] ) ) {
-                echo '<input type="hidden" name="s" value="' . esc_attr( trim( $_REQUEST['s'] ) ) . '" />';
-            }
-            if ( ! empty( $_REQUEST['paged'] ) ) {
-                echo '<input type="hidden" name="paged" value="' . (int)$_REQUEST['paged'] . '" />';
-            }
-            add_filter( 'set_url_scheme', [$location_list, 'mangle_url_scheme'], 10, 3 );
-            $location_list->search_box( __( 'Search', 'easymap' ), 'easymap-location-search' );
-            $location_list->display();
-            remove_filter( 'set_url_scheme', [$location_list, 'mangle_url_scheme'], 10 );
-            echo '</form>';
-            echo '</div>';
         }
+
+        require_once plugin_dir_path( __FILE__ ) . 'include/class_location_admin.inc.php';
+        $location_list = EasyMap_Location_List::getInstance( $this->easymap_icon_style, $this->easymap_location_list,
+                                                             $this->easymap_locale, $this->Utility, $this->easymap_location_navigation() );
+        $location_list->prepare_items();
+
+        $action = admin_url( 'admin.php' );
+        echo '<div class="wrap">';
+        echo '<h1>' . wp_kses_post( $this->easymap_make_icon_html( 'appicon' ) ) . '&nbsp;&nbsp;' . esc_html( 'EasyMap' ) .
+             ': <small>' . esc_html__( 'Locations', 'easymap' ) . '</small></h1>';
+        echo '<form name="easymap-location-form" method="get" action="' . esc_url( $action ) . '">';
+        echo '<input type="hidden" name="page" value="' . esc_attr( EASYMAP_LOCATION_LIST_PAGE_NAME ) . '" />';
+        $location_list->search_box( __( 'Search', 'easymap' ), 'easymap-location-search' );
+        $location_list->display();
+        echo '</form></div>';
+    }
+
+    protected function easymap_location_navigation() : array {
+        $navigation = array();
+        foreach ( ['orderby', 'order', 's', 'paged'] as $key ) {
+            // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- List navigation only.
+            if ( ! isset( $_GET[$key] ) || ! is_string( $_GET[$key] ) ) {
+                continue;
+            }
+            // phpcs:ignore WordPress.Security.NonceVerification.Recommended, WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Sanitized below.
+            $value = wp_unslash( $_GET[$key] );
+            $navigation[$key] = 's' === $key ? sanitize_text_field( $value ) : sanitize_key( $value );
+        }
+        return( $navigation );
     }
 
     /**
@@ -2019,107 +1579,26 @@ class EasyMap {
      *
      * @since 1.0.0
      */
-    public function easymap_admin_location_edit( $location_id ) {
-        if ( ! is_admin( ) || ! is_user_logged_in() || ! current_user_can( 'administrator' ) )  {
+    public function easymap_admin_location_edit( $location_id, ?array $form = null, int $override = 0 ) {
+        if ( ! is_admin() || ! current_user_can( 'administrator' ) || ! current_user_can( 'manage_options' ) ) {
             return;
         }
-        $cancel_url = admin_url( 'admin.php' ) . '?page=' . EASYMAP_LOCATION_LIST_PAGE_NAME;
-        $action = $cancel_url . '&action=edit';
-        echo '<div class="wrap">';
-        echo '<h1>' . $this->easymap_make_icon_html( 'appicon' ) . '&nbsp;&nbsp;' . esc_html( 'EasyMap' ) .
-             ': <small>' . esc_html__( 'Location', 'easymap' ) . '</small></h1>';
-        if ( empty( $_POST['submit_location'] ) || empty( $_POST['location'] ) ) {
-            if ( $location_id == 'new' ) {
-                // New location
-                $pr = $this->easymap_init_location( true );
-                $pr['id'] = $location_id;
-            } elseif ( (int)$location_id < 201 && (int)$location_id > 0 ) {
-                $pr = $this->easymap_location_list[$location_id];
-                // error_log('Existing record:'.print_r($pr, true));
-            } else {
-                error_log( basename(__FILE__) . ' (' . __FUNCTION__ . '): Unexpected location ID ("' . $location_id . '")' );
-                echo '<div class="notice notice-error is-dismissible"><p>'.
-                     esc_html__( 'Unable to fetch location', 'easymap' ) . ':<br/><br/>' .
-                     esc_html__( 'Invalid location ID', 'easymap' ) . ' (' . esc_html( $location_id ) . ')' .
-                     '</p>';
-                echo '<p>' .
-                     esc_html__( 'Click the back button in your browser and try again', 'easymap' ) .
-                     ', ' .
-                     esc_html__( 'or', 'easymap' ) . ' ' .
-                     '<a href="' . esc_attr( admin_url( 'admin.php' ) . '?page=' . EASYMAP_LOCATION_LIST_PAGE_NAME ) . '">' .
-                     esc_html__( 'go to list of locations', 'easymap' ) .
-                     '</a></p></div>';
-                return;
-            }
-        } else {
-            // Retain form fields
-            // error_log( basename(__FILE__) . ' (' . __FUNCTION__ . '): Retaining fields' );
-            $pr = $this->easymap_init_location( false );
-            $pr['id'] = $_POST['location'];
-            $pr['al'] = $this->Utility->x_strtolower( $Utility->x_substr( trim( sanitize_text_field( $_POST['alias'] ) ), 0, 64 ) );
-            $pr['na'] = $this->Utility->x_substr( trim( sanitize_text_field( $_POST['name'] ) ), 0, 100 );
-            //$pr['co'] = sanitize_hex_color( $this->Utility->x_substr( trim( $_POST['color'] ), 0, 7 ) );
-            $pr['sa'] = $this->Utility->x_substr( trim( sanitize_text_field( $_POST['address'] ) ), 0, 100 );
-            $pr['sn'] = $this->Utility->x_substr( trim( sanitize_text_field( $_POST['number'] ) ), 0, 20 );
-            $pr['ci'] = $this->Utility->x_substr( trim( sanitize_text_field( $_POST['city'] ) ), 0, 100 );
-            $pr['st'] = $this->Utility->x_substr( trim( sanitize_text_field( $_POST['state'] ) ), 0, 100 );
-            $pr['pc'] = $this->Utility->x_substr( trim( sanitize_text_field( $_POST['zip'] ) ), 0, 100 );
-            $pr['ph'] = $this->Utility->x_substr( trim( sanitize_text_field( $_POST['phone'] ) ), 0, 100 );
-            $pr['em'] = $this->Utility->x_substr( trim( sanitize_text_field( $_POST['email'] ) ), 0, 100 );
-            $pr['ws'] = $this->Utility->x_substr( trim( sanitize_text_field( $_POST['website'] ) ), 0, 100 );
-            $pr['la'] = $this->Utility->x_substr( trim( sanitize_text_field( $_POST['pos_lat'] ) ), 0, 32 );
-            $pr['lo'] = $this->Utility->x_substr( trim( sanitize_text_field( $_POST['pos_long'] ) ), 0, 32 );
-            //$pr['no'] = $this->Utility->x_substr( sanitize_textarea_field( wp_kses_post( trim( $_POST['description'] ) ) ), 0, 1024 );
-            $pr['no'] = $this->Utility->x_substr( trim( wp_kses_post( $_POST['description'] ) ) , 0, 1024 );
-            if ( ! empty( $_POST['active'] ) ) {
-                $pr['ac']   = true;
-            } else {
-                $pr['ac']   = false;
-            }
-            if ( ! empty( $_POST['location-override'] ) ) {
-                $pr['location_override'] = (int)sanitize_text_field( $_POST['location-override'] );
-            }
+        $cancel_url = admin_url( 'admin.php?page=' . EASYMAP_LOCATION_LIST_PAGE_NAME );
+        $cancel_url = add_query_arg( array_map( 'rawurlencode', $this->easymap_location_navigation() ), $cancel_url );
+        $action = add_query_arg( 'action', 'edit', $cancel_url );
+        $pr = 'new' === $location_id ? $this->easymap_init_location( true ) : $this->easymap_location_list[$location_id];
+        if ( null !== $form ) {
+            $pr = $form;
+            $pr['location_override'] = $override;
         }
+        echo '<div class="wrap">';
+        echo '<h1>' . wp_kses_post( $this->easymap_make_icon_html( 'appicon' ) ) . '&nbsp;&nbsp;' . esc_html( 'EasyMap' ) .
+             ': <small>' . esc_html__( 'Location', 'easymap' ) . '</small></h1>';
         ob_start();
         echo '<div id="poststuff">';
-        echo '<form method="post" name="easymap-location-edit-form" id="easymap-location-edit-form" action="' . $action . '">';
-        $edit_nonce = wp_create_nonce( 'easymap-location-edit' );
-        echo wp_nonce_field( 'easymap-location-edit', 'easymap_nonce', true, false );
-        // Table navigation retention
-        if ( ! empty( $_REQUEST['orderby'] ) ) {
-            $field_val = trim( sanitize_key( $_REQUEST['orderby'] ) );
-            $cancel_url = add_query_arg( 'orderby', rawurlencode( $field_val ), $cancel_url );
-            echo '<input type="hidden" name="orderby" value="' . esc_attr( $field_val ). '" />';
-        }
-        if ( ! empty( $_REQUEST['order'] ) ) {
-            $field_val = trim( sanitize_key( $_REQUEST['order'] ) );
-            $cancel_url = add_query_arg( 'order', rawurlencode( $field_val ), $cancel_url );
-            echo '<input type="hidden" name="order" value="' . esc_attr( $field_val ). '" />';
-        }
-        if ( ! empty( $_REQUEST['s'] ) ) {
-            $field_val = trim( sanitize_text_field( $_REQUEST['s'] ) );
-            $cancel_url = add_query_arg( 's', $field_val, $cancel_url );
-            //$cancel_url = add_query_arg( 's', rawurlencode( $field_val ), $cancel_url );
-            if ( ! empty( $_REQUEST['snonce'] ) ) {
-                $snonce = sanitize_key( $_REQUEST['snonce'] );
-                echo '<input type="hidden" name="snonce" value="' . esc_attr( $snonce ). '" />';
-                $cancel_url = add_query_arg( 'snonce', $snonce, $cancel_url );
-            }
-            echo '<input type="hidden" name="s" value="' . esc_attr( $field_val ). '" />';
-        }
-        if ( ! empty( $_REQUEST['paged'] ) ) {
-            $field_val = trim( sanitize_key( $_REQUEST['paged'] ) );
-            $cancel_url = add_query_arg( 'paged', (int)$field_val, $cancel_url );
-            echo '<input type="hidden" name="paged" value="' . esc_attr( $field_val ). '" />';
-        }
-        // Editing related
-        if ( $location_id !== 'new' ) {
-            echo '<input type="hidden" name="location" value="' . esc_attr( (int)$location_id ). '" />';
-        } else {
-            echo '<input type="hidden" name="location" value="' . esc_attr( $location_id ) . '" />';
-        }
-        $delete_url = add_query_arg( 'easymap_nonce', $edit_nonce, $cancel_url );
-        $delete_url = add_query_arg( 'delete_location', esc_attr( (int)$location_id ), $delete_url );
+        echo '<form method="post" name="easymap-location-edit-form" id="easymap-location-edit-form" action="' . esc_url( $action ) . '">';
+        wp_nonce_field( 'easymap-location-edit', 'easymap_nonce' );
+        echo '<input type="hidden" name="location" value="' . esc_attr( $location_id ) . '" />';
         echo '<div class="easymap-form-edit-twocol">';
         echo '<div class="easymap-form-edit-pricol" id="easymap-location-primary">';
         // Location name
@@ -2130,7 +1609,7 @@ class EasyMap {
             $addon_str .= esc_html__( 'location ID', 'easymap' ) . ' ' . (int)$location_id;
         }
         $addon_str .= ')</small>';
-        echo '<h3>' . esc_html__( 'Location details', 'easymap' ) . $addon_str . '</h3>';
+        echo '<h3>' . esc_html__( 'Location details', 'easymap' ) . wp_kses_post( $addon_str ) . '</h3>';
         // Row #1
         // Location name
         echo '<div class="easymap-form-row" style="padding-bottom:5px;">';
@@ -2144,7 +1623,7 @@ class EasyMap {
             $is_new_location = true;
             $available_loc = array();
             for( $i = 1; $i < 201; $i++ ) {
-                if ( empty( $this->easymap_location_list[$i]['na'] ) ) {
+                if ( '' === $this->easymap_location_list[$i]['na'] ) {
                     $available_loc[] = $this->easymap_location_list[$i]['id'];
                 }
             }
@@ -2161,7 +1640,7 @@ class EasyMap {
                     }
                     echo '>' . esc_html( $c ). '</option>';
                 }
-                echo '</select></label>';
+                echo '</select>';
             } else {
                 ob_end_clean();
                 echo '<div class="notice notice-error is-dismissible"><p>'.
@@ -2171,7 +1650,7 @@ class EasyMap {
                      esc_html__( 'Click the back button in your browser and try again', 'easymap' ) .
                      ', ' .
                      esc_html__( 'or', 'easymap' ) . ' ' .
-                     '<a href="' . $cancel_url . '">' .
+                     '<a href="' . esc_url( $cancel_url ) . '">' .
                      esc_html__( 'go to list of location', 'easymap' ) .
                      '</a></p></div>';
                 return;
@@ -2195,7 +1674,11 @@ class EasyMap {
         echo '<div class="easymap-form-row" style="padding-bottom:5px;">';
         echo '<div>';
         echo '<label for="address">' . esc_html__( 'Street address', 'easymap' ) . '</label><br/>';
-        echo '<input type="text" name="address" id="address" size="58" maxlength="100" style="width:500px;" value="' . esc_attr( $pr['sa'] ) . '" spellcheck="true" autocomplete="off" required />';
+        echo '<input type="text" name="address" id="address" size="58" maxlength="100" style="width:500px;" value="' . esc_attr( $pr['sa'] ) . '" spellcheck="true" autocomplete="off"';
+        if ( 'google' === $this->easymap_map_provider ) {
+            echo ' required';
+        }
+        echo ' />';
         echo '</div>';
         echo '<div>';
         echo '<label for="number" title="' . esc_html__( 'Street number', 'easymap' ) . '">&nbsp;#</label><br/>';
@@ -2205,9 +1688,9 @@ class EasyMap {
         echo '<div style="padding-top:3px;">' . esc_html__( 'Active', 'easymap' ) . '</div>';
         echo '<fieldset style="padding-top:10px;display:flex;flex-direction:row;flex-wrap:wrap;">';
         echo '&nbsp;<input type="radio" name="active" id="active_yes" value="1" ' . ( $pr['ac'] ? 'checked="checked" ':'' ) . '/> ';
-        echo '<label for="active_yes" style="padding-left:0px;padding-right:15px;">' . esc_html__( 'Yes' ) . '</label>';
+        echo '<label for="active_yes" style="padding-left:0px;padding-right:15px;">' . esc_html__( 'Yes', 'default' ) . '</label>';
         echo '<input type="radio" name="active" id="active_no" value="0" ' . ( empty( $pr['ac'] ) ? 'checked="checked" ':'' ) . '/> ';
-        echo '<label for="active_no" style="padding-left:0px;">' . esc_html__( 'No' ) . '</label>';
+        echo '<label for="active_no" style="padding-left:0px;">' . esc_html__( 'No', 'default' ) . '</label>';
         echo '</fieldset>';
         echo '</div>';
         echo '</div>';
@@ -2261,7 +1744,7 @@ class EasyMap {
         echo '<div style="flex: 1 !important;">';
         echo '<label for="description">' . esc_html__( 'Description (HTML allowed)', 'easymap' ) . '</label><br/>';
         echo '<textarea name="description" id="description" rows="6" style="width:100% !important;min-width:450px;">' .
-             esc_html( $pr['no'] ) .
+             esc_textarea( $pr['no'] ) .
              '</textarea>';
         echo '</div>';
         echo '</div>';
@@ -2269,7 +1752,7 @@ class EasyMap {
         echo '<div>';
         submit_button( __( 'Save', 'easymap' ), 'primary', 'submit_location', false );
         echo '&nbsp;';
-        echo '<a href="' . esc_url_raw( $cancel_url ) . '" class="button cancel">' . esc_html__( 'Cancel', 'easymap' ) . '</a>';
+        echo '<a href="' . esc_url( $cancel_url ) . '" class="button cancel">' . esc_html__( 'Cancel', 'easymap' ) . '</a>';
         echo '</div>';
         echo '<div style="margin-left:auto;">';
         echo '<input type="reset" name="reset_location" id="reset_location" class="button button-secondary" value="' . esc_html__( 'Reset form data', 'easymap' ) . '" />';
@@ -2277,540 +1760,269 @@ class EasyMap {
         echo '</div>';
         echo '</div>';//easymap-form-edit-pricol
 
-        $output_copy_JS = false;
-
-        // 50%
         echo '<div class="easymap-form-edit-seccol" id="easymap-location-secondary">';
-        echo '<h2 style="padding-left:0;padding-bottom:0;">' . esc_html__( 'Google Maps lookup', 'easymap' ) . '</h2>';
-        if ( empty( $this->easymap_google_geodata_api_key ) ) {
-            echo '<p>' . esc_html__( 'Please configure your', 'easymap' ) .
-                 ' <a href="' . esc_url( admin_url('admin.php') . '?page=' . 'easymap' ) . '">' .
-                 esc_html__( 'Google Geodata API key', 'easymap' ) . '</a> ' .
-                 esc_html__( 'to perform lookups', 'easymap' ) . '</p>';
-        } elseif ( empty ( $pr['sa'] ) ) {
-            echo '<p>' . esc_html__( 'Please specify, as a minimum, the location street address to perform a Google Maps lookup', 'easymap' ) . '</p>';
+        if ( 'google' === $this->easymap_map_provider ) {
+            echo '<h2 style="padding-left:0;padding-bottom:0;">' . esc_html__( 'Google Maps lookup', 'easymap' ) . '</h2>';
+            $this->easymap_location_geocoding( $pr );
         } else {
-            // Google Maps lookup
-            //https://developer.wordpress.org/reference/classes/wp_http/request/
-            $url = 'https://maps.googleapis.com/maps/api/geocode/json' .
-                   '?address=';
-            $address = $pr['sa'];
-            if ( ! empty( $pr['sn'] ) ) {
-                // Append street number
-                $address .= ' ' . $pr['sn'];
-            }
-            if ( ! empty( $pr['pc'] ) && ! empty( $pr['ci'] ) ) {
-                // Append postal/zipcode and city
-                $address .= ',' . $pr['pc'] . ' ' . $pr['ci'];
-            } elseif ( ! empty( $pr['ci'] ) ) {
-                // Append city
-                $address .= ',' . $pr['ci'];
-            }
-            if ( ! empty( $pr['st'] ) ) {
-                // Append state
-                $address .= ',' . $pr['st'];
-            }
-            if ( ! empty( $this->easymap_google_country ) ) {
-                // Append default country, if any
-                $address .= ',' . $this->easymap_google_country;
-            }
-            $url .= urlencode( $address ) . '&key=' . $this->easymap_google_geodata_api_key . '&region=' . urlencode( $this->easymap_google_region );
-            $google_lookup = wp_remote_get( $url, array( 'method' => 'GET',
-                                            // '
-                                            ), );
-            if ( is_array( $google_lookup ) && ! is_wp_error( $google_lookup ) ) {
-                if ( empty( $google_lookup['response'] ) || empty( $google_lookup['response']['code'] ) || $google_lookup['response']['code'] != 200 ) {
-                    echo '<div class="easymap-error">'.
-                         esc_html__( 'Unable to retrieve information from Google Maps', 'easymap' ) .
-                         '</div>';
-                    if ( ! empty( $google_lookup['response'] ) ) {
-                        error_log( basename( __FILE__ ) . ' (' . __FUNCTION__ . '): Google lookup returned error: ' . "\n" .
-                                   print_r( $google_lookup['response'], true ) );
-                    } else {
-                        error_log( basename( __FILE__ ) . ' (' . __FUNCTION__ . '): Google lookup returned unkown error' );
-                    }
-                } else {
-                    $json = @ json_decode( wp_remote_retrieve_body( $google_lookup ), true );
-                    /*echo "<pre>JSON: " . esc_html(print_r($json, true)) . '</pre>';*/
-                    if ( empty( $json['results'][0] ) ) {
-                        echo '<div class="easymap-error">'.
-                             esc_html__( 'Unable to retrieve information from Google Maps', 'easymap' ) .
-                             '</div>';
-                    } else {
-                        $json = $json['results'][0];
-                        if ( ! empty( $json['formatted_address'] ) ) {
-                            echo '<p><strong>' .
-                                    esc_html__( 'Address', 'easymap' ) .
-                                    '</strong><br/>' .
-                                    esc_html( $json['formatted_address'] ) . '</p>';
-                            }
-                        echo '<p><strong>' .
-                             esc_html__( 'Geolocation', 'easymap' ) .
-                             '</strong><br/>';
-                        if ( ! empty( $json['geometry']['location'] ) ) {
-                            echo esc_html__( 'Lat', 'easymap' ) . ': ' . esc_html( $json['geometry']['location']['lat'] ) . '&nbsp;&nbsp;&nbsp;' .
-                                 esc_html__( 'Long', 'easymap' ) . ': ' . esc_html( $json['geometry']['location']['lng'] );
-                            if ( (string)$json['geometry']['location']['lat'] == (string)$pr['la'] && (string)$json['geometry']['location']['lng'] == (string)$pr['lo'] ) {
-                                // Show green checkmark to indicate it matches stored information
-                                echo '&nbsp;' . $this->easymap_make_icon_html( 'greencheck' );
-                            } else {
-                                // Allow geolocation information to be copied
-                                echo '<div>';
-                                echo '<button type="button" class="button" name="easymap_copygeo" id="easymap_copygeo" ' .
-                                     'data-coord="' . esc_attr( $json['geometry']['location']['lat'] . ',' . $json['geometry']['location']['lng'] ) . '">' .
-                                     esc_html__( 'Copy', 'easymap' ) . '&nbsp;' . $this->easymap_make_icon_html( 'copy' ) .
-                                     '</button>';
-                                echo '</div>';
-                                $output_copy_JS = true;
-                            }
-                        } else {
-                            esc_html__( 'No information', 'easymap' );
-                        }
-                        echo '</p>';
-                        /*
-                        echo '<pre>';
-                        print_r($json);
-                        echo '</pre>';
-                        */
-                    }
-                }
-            } else {
-                echo '<div class="easymap-error">'.
-                     esc_html__( 'Unable to retrieve information from Google Maps', 'easymap' ) .
-                     '</div>';
-            }
+            echo '<p>' . esc_html__( 'Enter latitude and longitude from a source you can use with OpenStreetMap.', 'easymap' ) . '</p>';
         }
-
-        if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-            echo '<div style="background-color:greenyellow;border:3px solid green;padding:3px;">{debug}';
-            echo '<p>';
-            echo esc_url( $url );
-            echo '</p>';
-            echo '<p><pre>';
-            echo print_r($_REQUEST, true);
-            echo '</pre>';
-            echo '</div>';
-        }
-
-        echo '</div>';//easymap-form-edit-seccol
-
-        echo '</div>';// easymap-form-edit-twocol
-
-        echo '</form>';
-        echo '</div>';
-        echo '</div>';
-
-        // Possibly output Javascript to handle geolocation copy button
-        if ( $output_copy_JS ) {
-            echo "\n" . '<script type="text/javascript">';
-            echo 'let easymapCopyGeoButton;' . "\n";
-            echo 'function easymapDoCopyGeo(e) {
-                      var googleCoord = easymapCopyGeoButton.getAttribute("data-coord").split(",");
-                      document.getElementById("pos_lat").setAttribute("value", googleCoord[0]);
-                      document.getElementById("pos_long").setAttribute("value", googleCoord[1]);
-                  }' . "\n";
-            echo 'function easymapCopyGeoSetup() {
-                    easymapCopyGeoButton = document.getElementById("easymap_copygeo");
-                    if (easymapCopyGeoButton) {
-                      easymapCopyGeoButton.addEventListener("click", easymapDoCopyGeo);
-                    }
-                  }' . "\n";
-            echo 'if (document.readyState === "complete" ||
-                    (document.readyState !== "loading" && !document.documentElement.doScroll)) {
-                        easymapCopyGeoSetup();
-                    } else {
-                        document.addEventListener("DOMContentLoaded", easymapCopyGeoSetup);
-                  }' . "\n";
-            echo '</script>' . "\n";
-        }
+        echo '</div></div></form></div></div>';
         ob_end_flush();
     }
 
+    protected function easymap_location_geocoding( array $location ) {
+        if ( '' === $this->easymap_google_geocoding_api_key ) {
+            echo '<p><a href="' . esc_url( admin_url( 'admin.php?page=easymap' ) ) . '">' .
+                 esc_html__( 'Configure a Google Geocoding API key to perform lookups', 'easymap' ) . '</a></p>';
+            return;
+        }
+        if ( '' === trim( $location['sa'] ) ) {
+            echo '<p>' . esc_html__( 'Please specify, as a minimum, the location street address to perform a Google Maps lookup', 'easymap' ) . '</p>';
+            return;
+        }
+
+        $address = [
+            trim( $location['sa'] . ' ' . $location['sn'] ),
+            trim( $location['pc'] . ' ' . $location['ci'] ),
+            trim( $location['st'] ),
+            $this->easymap_google_country,
+        ];
+        $url = add_query_arg( array_map( 'rawurlencode', [
+            'address' => implode( ',', array_filter( $address ) ),
+            'key'     => $this->easymap_google_geocoding_api_key,
+            'region'  => $this->easymap_google_region,
+        ] ), 'https://maps.googleapis.com/maps/api/geocode/json' );
+        $response = wp_safe_remote_get( $url, ['timeout' => 5, 'redirection' => 0] );
+        $body = 200 === (int)wp_remote_retrieve_response_code( $response ) ? json_decode( wp_remote_retrieve_body( $response ), true ) : null;
+        $result = $body['results'][0] ?? null;
+        $lat = $this->easymap_coordinate( $result['geometry']['location']['lat'] ?? null, 90 );
+        $lng = $this->easymap_coordinate( $result['geometry']['location']['lng'] ?? null, 180 );
+        if ( 'OK' !== ( $body['status'] ?? '' ) || false === $lat || false === $lng || '' === $lat || '' === $lng ) {
+            echo '<div class="easymap-error">' . esc_html__( 'Unable to retrieve information from Google Maps', 'easymap' ) . '</div>';
+            return;
+        }
+
+        if ( isset( $result['formatted_address'] ) && is_string( $result['formatted_address'] ) ) {
+            echo '<p><strong>' . esc_html__( 'Address', 'easymap' ) . '</strong><br/>' .
+                 esc_html( $result['formatted_address'] ) . '</p>';
+        }
+        echo '<p><strong>' . esc_html__( 'Geolocation', 'easymap' ) . '</strong><br/>' .
+             esc_html( $lat . ', ' . $lng ) . '</p>';
+        echo '<button type="button" class="button" id="easymap_copygeo" data-coord="' . esc_attr( $lat . ',' . $lng ) . '">' .
+             esc_html__( 'Copy', 'easymap' ) . '&nbsp;' . wp_kses_post( $this->easymap_make_icon_html( 'copy' ) ) . '</button>';
+    }
+
+    protected function easymap_marker_content( array $location ) : string {
+        $html = '<div id="easymap-info-window">';
+        $html .= '<div class="easymap-info-title">' . esc_html( $location['na'] ) . '</div>';
+        $contact = array(
+            'website' => [$location['ws'], esc_url( $location['ws'], ['http', 'https'] )],
+            'email'   => [$location['em'], esc_url( 'mailto:' . sanitize_email( $location['em'] ), ['mailto'] )],
+            'phone'   => [$location['ph'], esc_url( 'tel:' . preg_replace( '/[^0-9+]/', '', $location['ph'] ), ['tel'] )],
+        );
+        $links = '';
+        foreach ( $contact as $class => [$label, $url] ) {
+            if ( '' === $label ) {
+                continue;
+            }
+            $text = esc_html( $label );
+            if ( ! in_array( $url, ['', 'mailto:', 'tel:'], true ) ) {
+                $target = 'website' === $class ? ' target="_blank" rel="noopener noreferrer"' : '';
+                $text = '<a class="easymap-info-link" href="' . $url . '"' . $target . '>' . $text . '</a>';
+            }
+            $links .= '<div class="easymap-info-' . esc_attr( $class ) . '">' . $text . '</div>';
+        }
+        if ( '' !== $links ) {
+            $html .= '<div class="easymap-info-contact">' . $links . '</div>';
+        }
+        if ( '' !== $location['sa'] || '' !== $location['ci'] || '' !== $location['st'] ) {
+            $fields = [
+                '{streetname}'   => esc_html( $location['sa'] ),
+                '{streetnumber}' => esc_html( $location['sn'] ),
+                '{city}'         => esc_html( $location['ci'] ),
+                '{state}'        => esc_html( $location['st'] ),
+                '{postalcode}'   => esc_html( $location['pc'] ),
+                '{br}'           => '<br/>',
+            ];
+            $template = $this->easymap_template_to_data( (int)$this->easymap_google_marker_address_template );
+            $address = preg_replace_callback( '/\{[\w+]+\}/', static function ( array $match ) use ( $fields ) {
+                return( $fields[$match[0]] ?? '' );
+            }, $template );
+            $html .= '<div class="easymap-info-address">' . wp_kses_post( $address ) . '</div>';
+        }
+        if ( '' !== $location['no'] ) {
+            $html .= '<div class="easymap-info-description"><div class="easymap-info-description-text">';
+            $html .= wp_kses_post( nl2br( $location['no'] ) );
+            $html .= '</div></div>';
+        }
+        return( $html . '</div>' );
+    }
+
+    protected function easymap_map_markers( string $selection ) : array {
+        $locations = $this->easymap_location_list;
+        if ( '' !== $selection ) {
+            $aliases = array();
+            foreach ( $locations as $id => $location ) {
+                if ( '' !== $location['al'] ) {
+                    $aliases[$this->Utility->x_strtolower( $location['al'] )] = $id;
+                }
+            }
+            $selected = array();
+            foreach ( explode( ',', $selection, 255 ) as $term ) {
+                $term = trim( $this->Utility->x_strtolower( $term ) );
+                $id = $this->easymap_location_id( $term ) ?: ( $aliases[$term] ?? 0 );
+                if ( $id ) {
+                    $selected[$id] = $locations[$id];
+                }
+            }
+            $locations = $selected;
+        }
+
+        $markers = array();
+        foreach ( $locations as $location ) {
+            if ( ! $location['ac'] ) {
+                continue;
+            }
+            $lat = $this->easymap_coordinate( $location['la'], 90 );
+            $lng = $this->easymap_coordinate( $location['lo'], 180 );
+            if ( ! is_string( $lat ) || '' === $lat || ! is_string( $lng ) || '' === $lng ) {
+                continue;
+            }
+            $markers[] = [
+                'title'    => $location['na'],
+                'position' => ['lat' => (float)$lat, 'lng' => (float)$lng],
+                'content'  => $this->easymap_marker_content( $location ),
+            ];
+        }
+        return( $markers );
+    }
+
+    protected function easymap_leaflet_tiles() : array {
+        $defaults = [
+            'url' => 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+            'attribution' => '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+        ];
+        $layer = apply_filters( 'easymap_leaflet_tiles', $defaults );
+        if ( ! is_array( $layer ) || ! is_string( $layer['url'] ?? null ) || ! is_string( $layer['attribution'] ?? null ) ) {
+            return( $defaults );
+        }
+
+        $tokens = ['{z}' => '%7Bz%7D', '{x}' => '%7Bx%7D', '{y}' => '%7By%7D'];
+        $template = strtr( $layer['url'], $tokens );
+        if ( false !== strpbrk( $template, '{}' ) ) {
+            return( $defaults );
+        }
+        $url = esc_url_raw( $template, ['https'] );
+        $parts = wp_parse_url( $url );
+        if ( 'https' !== ( $parts['scheme'] ?? '' ) || empty( $parts['host'] ) || isset( $parts['user'] ) || isset( $parts['pass'] ) ||
+             'tile.openstreetmap.org' === strtolower( rtrim( $parts['host'], '.' ) ) ) {
+            return( $defaults );
+        }
+        foreach ( $tokens as $token ) {
+            if ( false === strpos( $url, $token ) ) {
+                return( $defaults );
+            }
+        }
+        $attribution = trim( wp_kses( $layer['attribution'], ['a' => ['href' => true]], ['https'] ) );
+        if ( '' === $attribution ) {
+            return( $defaults );
+        }
+        return( ['url' => strtr( $url, array_flip( $tokens ) ), 'attribution' => $attribution] );
+    }
+
+    protected function easymap_enqueue_leaflet() {
+        $leaflet = plugin_dir_url( __FILE__ ) . 'externals/leaflet/';
+        $version = '1.9.4';
+        wp_enqueue_style( 'easymap-leaflet', $leaflet . 'leaflet.css', [], $version );
+        wp_enqueue_script( 'easymap-leaflet', $leaflet . 'leaflet.js', [], $version, true );
+        wp_enqueue_script( 'easymap-public-leaflet', plugin_dir_url( __FILE__ ) . 'js/easymap-public-leaflet.js',
+                           ['easymap-leaflet'], $this->easymap_resource_mtime( __DIR__ . '/js/easymap-public-leaflet.js' ), true );
+    }
+
+    protected function easymap_enqueue_google_maps() {
+        $url = add_query_arg( array_map( 'rawurlencode', [
+            'key'      => $this->easymap_google_geodata_api_key,
+            'callback' => 'easymap_initmap',
+            'v'        => 'weekly',
+            'region'   => $this->easymap_google_region,
+            'language' => $this->easymap_google_language,
+        ] ), 'https://maps.googleapis.com/maps/api/js' );
+        wp_enqueue_script( 'easymap-public', plugin_dir_url( __FILE__ ) . 'js/easymap-public.js',
+                           array(), $this->easymap_resource_mtime( __DIR__ . '/js/easymap-public.js' ), true );
+        wp_enqueue_script( 'easymap-google-maps', esc_url_raw( $url ), ['easymap-public'], null, true );
+    }
+
     /**
-     * Shortcode handler for [easymap_map].
-     *
-     * Handler for [easymap_map] shortcode, public facing side only.
-     *
-     * [easymap_map markers="alias1,id1,id2,alias2,..."][/easymap_map]
-     * [easymap_map poi=true][/easymap_map]
+     * Render [easymap_map].
      *
      * @since 1.0.0
      */
     public function easymap_shortcode_map( $atts, $content, $tag ) {
-        if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-            error_log( basename(__FILE__) . ' (' . __FUNCTION__ . ')' );
-            error_log( '$atts: ' . var_export( $atts, true ) );
-            error_log( '$content: "' . $content . '"' );
-            error_log( '$tag: "' . $tag . '"' );
-        }
-        // Make sure there's a key
-        if ( empty( $this->easymap_google_geodata_api_key ) ) {
-            error_log( basename(__FILE__) . ' (' . __FUNCTION__ . '): No Google Geodata services API key configured' );
+        $google = 'google' === $this->easymap_map_provider;
+        if ( $this->easymap_did_map_shortcode || ( $google && '' === $this->easymap_google_geodata_api_key ) ) {
             return( '' );
         }
-        // Make sure we don't do more than one shortcode per run
-        if ( $this->easymap_did_map_shortcode ) {
-            error_log( basename(__FILE__) . ' (' . __FUNCTION__ . '): Shortcode for EasyMap has already been used once' );
+        $this->easymap_did_map_shortcode = true;
+
+        $atts = shortcode_atts( [
+            'markers'    => '',
+            'greedy'     => $this->easymap_google_greedy_control,
+            'fullscreen' => $this->easymap_google_show_fullscreen,
+            'streetview' => $this->easymap_google_show_streetview,
+            'poi'        => $this->easymap_google_show_poi,
+            'transit'    => $this->easymap_google_show_transit,
+            'landscape'  => $this->easymap_google_show_landscape,
+            'zoom'       => $this->easymap_google_start_zoom,
+        ], $atts, 'easymap_map' );
+
+        $center = null;
+        $lat = $this->easymap_google_start_lat;
+        $lng = $this->easymap_google_start_lng;
+        if ( is_string( $lat ) && '' !== $lat && is_string( $lng ) && '' !== $lng ) {
+            $center = ['lat' => (float)$lat, 'lng' => (float)$lng];
+        }
+        $settings = [
+            'center'    => $center,
+            'zoom'      => (int)$this->easymap_validate_setting( $atts['zoom'], 'zoom' ),
+            'markers'   => $this->easymap_map_markers( (string)$atts['markers'] ),
+        ];
+        if ( $google ) {
+            $settings += $this->easymap_google_map_settings( $atts );
+        } else {
+            $settings['tiles'] = $this->easymap_leaflet_tiles();
+        }
+        $data = wp_json_encode( $settings, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT );
+        if ( false === $data ) {
             return( '' );
-        } else {
-            $this->easymap_did_map_shortcode = true;
         }
 
-        // Figure out selected markers (we default to all)
-        $markers = array();
-        if ( empty( $atts['markers'] ) ) {
-            // No markers specified
-            foreach( $this->easymap_location_list as $k => $v ) {
-                if ( $v['ac'] && ! empty( $v['la'] ) && ! empty( $v['lo'] ) ) {
-                    $markers[] = array( 'na' => $v['na'],
-                                        'sa' => $v['sa'],
-                                        'sn' => $v['sn'],
-                                        'ci' => $v['ci'],
-                                        'st' => $v['st'],
-                                        'pc' => $v['pc'],
-                                        'ph' => $v['ph'],
-                                        'em' => $v['em'],
-                                        'ws' => $v['ws'],
-                                        'no' => nl2br( $v['no'] ),
-                                        'la' => $v['la'],
-                                        'lo' => $v['lo'] );
-                }
-            }
+        if ( $google ) {
+            $this->easymap_enqueue_google_maps();
         } else {
-            // Specific markers specified
-            $atts['markers'] = $this->Utility->x_strtolower( $atts['markers'] );
-            $selected_markers = explode( ',', $atts['markers'], 255 );
-            foreach( $selected_markers as $s_k => $s_v ) {
-                $s_v = trim( $s_v );
-                $got_match = false;
-                if ( is_numeric( $s_v ) ) {
-                    foreach( $this->easymap_location_list as $k => $v ) {
-                        if ( $v['id'] == $s_v ) {
-                            $got_match = true;
-                            $marker = $v;
-                        }
-                    } // foreach (locations)
-                } else {
-                    foreach( $this->easymap_location_list as $k => $v ) {
-                        if ( $v['al'] == $s_v ) {
-                            $got_match = true;
-                            $marker = $v;
-                        }
-                    } // foreach (locations)
-                }
-                if ( $got_match ) {
-                    if ( ! empty( $marker['ac'] ) ) {
-                        if ( ! empty( $marker['la'] ) && ! empty( $marker['lo'] ) ) {
-                            $markers[] = array( 'na' => $marker['na'],
-                                                'sa' => $marker['sa'],
-                                                'sn' => $marker['sn'],
-                                                'ci' => $marker['ci'],
-                                                'st' => $marker['st'],
-                                                'pc' => $marker['pc'],
-                                                'ph' => $marker['ph'],
-                                                'em' => $marker['em'],
-                                                'ws' => $marker['ws'],
-                                                'no' => nl2br( $marker['no'] ),
-                                                'la' => $marker['la'],
-                                                'lo' => $marker['lo'] );
-                        } else {
-                            error_log( basename(__FILE__) . ' (' . __FUNCTION__ . '): Specified marker "' . $s_v . '" is missing geo coordinates, skipped' );
-                        }
-                    } else {
-                        error_log( basename(__FILE__) . ' (' . __FUNCTION__ . '): Specified marker "' . $s_v . '" is not set to active, skipped' );
-                    }
-                }
-            }
+            $this->easymap_enqueue_leaflet();
         }
-        // Other arguments
-        $greedy_control = $this->easymap_google_greedy_control;
-        if ( ! empty( $atts['greedy'] ) ) {
-            if  ( $atts['greedy'] == '1' || $this->Utility->x_strtolower( $atts['greedy'] ) == 'true' ) {
-                $greedy_control = true;
-            } else {
-                $greedy_control = false;
-            }
-        }
-        $show_fullscreen = $this->easymap_google_show_fullscreen;
-        if ( ! empty( $atts['fullscreen'] ) ) {
-            if  ( $atts['fullscreen'] == '1' || $this->Utility->x_strtolower( $atts['fullscreen'] ) == 'true' ) {
-                $show_fullscreen = true;
-            } else {
-                $show_fullscreen = false;
-            }
-        }
-        $show_streetview = $this->easymap_google_show_streetview;
-        if ( ! empty( $atts['streetview'] ) ) {
-            if  ( $atts['streetview'] == '1' || $this->Utility->x_strtolower( $atts['streetview'] ) == 'true' ) {
-                $show_streetview = true;
-            } else {
-                $show_streetview = false;
-            }
-        }
-        $show_poi = $this->easymap_google_show_poi;
-        if ( ! empty( $atts['poi'] ) ) {
-            if ( $atts['poi'] == '1' || $this->Utility->x_strtolower( $atts['poi'] ) == 'true' ) {
-                $show_poi = true;
-            } else {
-                $show_poi = true;
-            }
-        }
-        $show_transit = $this->easymap_google_show_transit;
-        if ( ! empty( $atts['transit'] ) ) {
-            if ( $atts['transit'] == '1' || $this->Utility->x_strtolower( $atts['transit'] ) == 'true' ) {
-                $show_transit = true;
-            } else {
-                $show_transit = false;
-            }
-        }
-        $show_landscape = $this->easymap_google_show_landscape;
-        if ( ! empty( $atts['landscape'] ) ) {
-            if ( $atts['landscape'] == '1' || $this->Utility->x_strtolower( $atts['landscape'] ) == 'true' ) {
-                $show_landscape = true;
-            } else {
-                $show_landscape = false;
-            }
-        }
-        $show_zoom = $this->easymap_google_start_zoom;
-        if ( ! empty( $atts['zoom'] ) && is_numeric( $atts['zoom'] ) ) {
-            $show_zoom = (int)$atts['zoom'];
-        }
+        return( '<div id="easymap-map" class="easymap-map" role="region" aria-label="' . esc_attr__( 'Location map', 'easymap' ) .
+                '" data-easymap="' . esc_attr( $data ) . '"></div>' );
+    }
 
-        // Google Maps options
-        if ( empty( $this->easymap_google_start_lat ) || empty( $this->easymap_google_start_lat ) ) {
-            $easymap_posStart = '';
-        } else {
-            $easymap_posStart = 'center: {lat:' . $this->easymap_google_start_lat . ',lng:' . $this->easymap_google_start_lng . '},';
+    protected function easymap_google_map_settings( array $atts ) : array {
+        foreach ( ['greedy', 'fullscreen', 'streetview', 'poi', 'transit', 'landscape'] as $key ) {
+            $atts[$key] = in_array( strtolower( (string)$atts[$key] ), ['1', 'true'], true );
         }
-        if ( empty( $show_zoom ) || (int)$show_zoom > 18 || (int)$show_zoom < 1 ) {
-            $easymap_setZoom = '';
-        } else {
-            $easymap_setZoom = 'var easymap_listener = google.maps.event.addListener(easymap_map, "idle", function(){
-                                  easymap_map.setZoom(' . (int)$show_zoom . ');
-                                  google.maps.event.removeListener(easymap_listener);
-                                  });';
-        }
-        $easymap_styles = '';
-        if ( empty( $show_poi ) ) {
-            $easymap_styles .= '{featureType: "poi", elementType: "labels", stylers: [{ visibility: "off" }]},';
-        } else {
-            $easymap_styles .= '{featureType: "poi", elementType: "labels", stylers: [{ visibility: "on" }]},';
-        }
-        if ( empty( $show_transit ) ) {
-            $easymap_styles .= '{featureType: "transit", elementType: "labels", stylers: [{ visibility: "off" }]},';
-        } else {
-            $easymap_styles .= '{featureType: "transit", elementType: "labels", stylers: [{ visibility: "on" }]},';
-        }
-        if ( empty( $show_landscape ) ) {
-            $easymap_styles .= '{featureType: "landscape", elementType: "labels", stylers: [{ visibility: "off" }]},';
-        } else {
-            $easymap_styles .= '{featureType: "landscape", elementType: "labels", stylers: [{ visibility: "on" }]},';
-        }
-        if ( ! empty( $easymap_styles ) ) {
-            $easymap_styles = 'styles:[' . $easymap_styles . '],';
-        }
-        if ( $this->easymap_google_marker_animation ) {
-            $easymap_marker_animation = '
-                       pin.addListener("mouseover", () => {
-                         if (pin.getAnimation() == null || typeof pin.getAnimation() === "undefined") {
-                           clearTimeout(easymap_bounceTimer);
-                           var thePin = pin;
-                           easymap_bounceTimer = setTimeout(function(){
-                             thePin.setAnimation(google.maps.Animation.BOUNCE);
-                           }, 250);
-                        }
-                       });
-                       pin.addListener("mouseout", () => {
-                         if (pin.getAnimation() !== null) {
-                            pin.setAnimation(null);
-                         }
-                         clearTimeout(easymap_bounceTimer);
-                       });
-                       ';
-        } else {
-            $easymap_marker_animation = '';
-        }
-        if ( $this->easymap_google_marker_hovereffect ) {
-            $easymap_marker_hover = '
-                       pin.addListener("mouseover", () => {
-                         pin.setIcon(easymap_marker_yellow);
-                       });
-                       pin.addListener("mouseout", () => {
-                         pin.setIcon(easymap_marker_std);
-                       });
-                       ';
-        } else {
-            $easymap_marker_hover = '';
-        }
-        // Google Maps javascript
-        $html = '<script type="text/javascript">
-                    const easymap_info_format = "' . $this->easymap_google_marker_address_data . '";
-                    const easymap_info_regex = /{[\w+]+}/g ;
-                    var easymap_info_array = null;
-                    const easymap_marker_std = {url:"https://maps.google.com/mapfiles/ms/icons/red-dot.png",};
-                    const easymap_marker_yellow = {url:"https://maps.google.com/mapfiles/ms/icons/yellow-dot.png",};
-                    var easymap_mapOptions;
-                    let easymap_markers = ' . @ wp_json_encode( $markers /*, JSON_NUMERIC_CHECK */ ) . ';
-                    let easymap_map;
-                    let easymap_mapInfo;
-                    var easymap_bounds = null;
-                    var easymap_bounceTimer = null;
-                    var easymap_setup = function() {
-                        easymap_info_array = easymap_info_format.split("{br}");
-                    }
-                    function easymap_makepin(marker) {
-                        const pin = new google.maps.Marker({
-                            map: easymap_map,
-                            position: {lat: parseFloat(marker.la), lng: parseFloat(marker.lo)},
-                            title: `${marker.na}`,
-                            icon: easymap_marker_std,
-                            /*label: "",*/
-                            visible: true,
-                            animation: null,
-                        });
-                        easymap_bounds.extend(pin.position);
-                        ' . $easymap_marker_hover .
-                        $easymap_marker_animation . '
-                        pin.addListener("click", () => {
-                            var infoContent = "<div id=\"easymap-info-window\">" +
-                                              "<div class=\"easymap-info-title\">" + `${marker.na}` + "</div>";
-                            /*
-                            easymap_info_array.forEach(function(keyword,index,a) {
-                                const matches = keyword.matchAll(easymap_info_regex);
-                                let alert_text = keyword + "\n";
-                                for (const match of matches) {
-                                    alert_text += `Found ${match[0]} start=${match.index} end=${match.index + match[0].length}` + "\n";
-                                }
-                                alert(alert_text);
-                            });
-                            */
-                            /*
-                            const matches = info_text.matchAll(keywords);
-                            let alert_text = "";
-                            for (const match of matches) {
-                                alert_text += `Found ${match[0]} start=${match.index} end=${match.index + match[0].length}` + "\n";
-                            }
-                            alert_text += info_text;
-                            alert(alert_text);
-                            */
-                            if (marker.ws.length) {
-                                var infoWebsite = "<div class=\"easymap-info-website\">" +
-                                    "<a class=\"easymap-info-link\" target=\"_blank\" href=\"" + `${marker.ws}` + "\">" + `${marker.ws}` + "</a>" +
-                                    "</div>";
-                            } else {
-                                var infoWebsite = "";
-                            }
-                            if (marker.em.length) {
-                                var infoEmail = "<div class=\"easymap-info-email\">" +
-                                    "<a class=\"easymap-info-link\" href=\"mailto:" + `${marker.em}` + "\">" + `${marker.em}` + "</a>" +
-                                    "</div>";
-                            } else {
-                                var infoEmail = "";
-                            }
-                            if (marker.ph.length) {
-                                var infoPhone  = "<div class=\"easymap-info-phone\">" +
-                                    "<a class=\"easymap-info-link\" href=\"tel:" + `${marker.ph}` + "\">" + `${marker.ph}` + "</a>" +
-                                    "</div>";
-                            } else {
-                                var infoPhone = "";
-                            }
-                            if (infoWebsite.length || infoEmail.length || infoPhone.length) {
-                                infoContent += "<div class=\"easymap-info-contact\">" +
-                                               infoWebsite +
-                                               infoEmail +
-                                               infoPhone +
-                                               "</div>";
-                            }
-                            if (marker.sa.length || marker.ci.length || marker.st.length) {
-                                infoContent += "<div class=\"easymap-info-address\">";
-                                easymap_info_array.forEach(function(keyword,index,a) {
-                                    let matches;
-                                    let match;
-                                    let replacement;
-                                    do {
-                                        matches = keyword.matchAll(easymap_info_regex);
-                                        let matchCount = 0;
-                                        for (match of matches) {
-                                            matchCount++;
-                                            switch(match[0]) {
-                                                case "{streetname}":   replacement = marker.sa; break;
-                                                case "{streetnumber}": replacement = marker.sn; break;
-                                                case "{city}":         replacement = marker.ci; break;
-                                                case "{state}":        replacement = marker.st; break;
-                                                case "{postalcode}":   replacement = marker.pc; break;
-                                                default:               replacement = "";        break;
-                                            }
-                                            let new_keyword = keyword.substring(0, match.index) + replacement + keyword.substring(match.index+match[0].length);
-                                            keyword = new_keyword;
-                                            break;
-                                        }
-                                        if (matchCount == 0) {
-                                            break;
-                                        }
-                                    } while (matches);
-                                    infoContent += keyword + "<br/>";
-                                });
-                                infoContent += "</div>";
-                            }
-                            if (marker.no.length) {
-                                infoContent += "<div class=\"easymap-info-description\">" +
-                                "<div class=\"easymap-info-description-text\">" +
-                                `${marker.no}` +
-                                "</div>" +
-                                "</div>";
-                            }
-                            infoContent += "</div>";
-                            easymap_mapInfo.setContent(infoContent);
-                            easymap_mapInfo.open(easymap_map, pin);
-                        });
-                        return(pin);
-                    }
-                    function easymap_initmap() {
-                        easymap_bounds = new google.maps.LatLngBounds();
-                        easymap_mapOptions = {
-                          ' . $easymap_posStart .
-                          ( ! empty( $show_fullscreen ) ?
-                            '' : 'zoomControlOptions: {
-                                    position: google.maps.ControlPosition.TOP_RIGHT,
-                                  },' ) .
-                          ( ! empty( $greedy_control ) ?
-                            'gestureHandling: "greedy",' : '' ) . '
-                          zoomControl: true,
-                          mapTypeControl: ' . ( ! empty( $this->easymap_google_show_typeselector ) ? 'true':'false' ) . ',
-                          streetViewControl: ' . ( ! empty( $show_streetview ) ? 'true':'false' ) . ',
-                          fullscreenControl: ' . ( ! empty( $show_fullscreen ) ? 'true':'false' ) . ',
-                          ' . $easymap_styles . '
-                        };
-                        easymap_map = new google.maps.Map(document.getElementById("easymap-map"), easymap_mapOptions);
-                        easymap_mapInfo = new google.maps.InfoWindow({content:"<h1>EasyMap</h1>"});
-                        easymap_map.addListener("click", () => {
-                            easymap_mapInfo.close();
-                        });
-                        easymap_markers.forEach(function(easymap_markers,index,a) {
-                            a[index]["marker"] = easymap_makepin(easymap_markers);
-                        });
-                        easymap_map.fitBounds(easymap_bounds);
-                        easymap_map.panToBounds(easymap_bounds);
-                        ' . $easymap_setZoom . '
-                    }
-                    /* Make sure we are ready */
-                    if (document.readyState === "complete" ||
-                            (document.readyState !== "loading" && !document.documentElement.doScroll)) {
-                        easymap_setup();
-                    } else {
-                        document.addEventListener("DOMContentLoaded", easymap_setup);
-                    }
-                </script>
-                ';
-        // Where the map is displayed
-        $html .= '<div id="easymap-map" class="easymap-map"></div>';
-        // Let's go ...
-        $html .= '<script type="text/javascript" src="https://maps.googleapis.com/maps/api/js?'.
-                 'key=' . $this->easymap_google_geodata_api_key .
-                 '&callback=easymap_initmap&libraries=&v=weekly'.
-                 '&region=' . rawurlencode( $this->easymap_google_region ) .
-                 '&language=' . rawurlencode( $this->easymap_google_language ) . '"></script>';
-        return( $html );
+        return [
+            'greedy'    => $atts['greedy'],
+            'fullscreen' => $atts['fullscreen'],
+            'streetview' => $atts['streetview'],
+            'type'      => $this->easymap_google_show_typeselector,
+            'animate'   => $this->easymap_google_marker_animation,
+            'hover'     => $this->easymap_google_marker_hovereffect,
+            'styles'    => [
+                ['featureType' => 'poi', 'elementType' => 'labels', 'stylers' => [['visibility' => $atts['poi'] ? 'on' : 'off']]],
+                ['featureType' => 'transit', 'elementType' => 'labels', 'stylers' => [['visibility' => $atts['transit'] ? 'on' : 'off']]],
+                ['featureType' => 'landscape', 'elementType' => 'labels', 'stylers' => [['visibility' => $atts['landscape'] ? 'on' : 'off']]],
+            ],
+        ];
     }
     /**
      * Init public facing side.
@@ -2824,52 +2036,12 @@ class EasyMap {
         add_shortcode( 'easymap_map', [ $this, 'easymap_shortcode_map' ] );
     }
     /**
-     * Do other init that needs to be delayed.
-     *
-     * @since 1.0.0
-     */
-    public function easymap_setup_other() {
-        if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-            error_log( basename(__FILE__) . ' (' . __FUNCTION__ . ')' );
-        }
-        // Setup "global" nonce for ajax, etc.
-        $this->easymap_nonce = wp_create_nonce( EASYMAP_PLUGINNAME_SLUG . EASYMAP_VERSION );
-        // Setup URL for ajax
-        $this->easymap_ajax_url = admin_url( 'admin-ajax.php' );
-    }
-    /**
-     * Debugging
-     */
-    public function easymap_admin_debug_update_option( $option, $old_value, $value ) {
-        if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-            if ( defined( 'EASYMAP_DEBUG_OPTIONS' && EASYMAP_DEBUG_OPTIONS ) ) {
-                error_log( basename(__FILE__) . ' (' . __FUNCTION__ . ')' );
-                error_log( 'option="' . $option . '" value="' . var_export( $value, true) . '" old_value="' . var_export( $old_value, true) );
-            }
-        }
-    }
-    public function easymap_admin_debug_updated_option( $option, $old_value, $value ) {
-        if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-            if ( defined( 'EASYMAP_DEBUG_OPTIONS' && EASYMAP_DEBUG_OPTIONS ) ) {
-                error_log( basename(__FILE__) . ' (' . __FUNCTION__ . ')' );
-                error_log( 'option="' . $option . '" value="' . var_export( $value, true) . '" old_value="' . var_export( $old_value, true) );
-            }
-        }
-    }
-    /**
      * Setup language support.
      *
      * @since 1.0.0
      */
     public function setup_locale() {
-        if ( ! load_plugin_textdomain( 'easymap',
-                                       false,
-                                       dirname( plugin_basename( __FILE__ ) ) . '/languages' ) ) {
-            /**
-             * We don't consider this to be a "real" error since 1.1.0
-             */
-            // error_log( 'Unable to load language file (' . dirname( plugin_basename( __FILE__ ) ) . '/languages' . ')' );
-        }
+        load_plugin_textdomain( 'easymap', false, dirname( plugin_basename( __FILE__ ) ) . '/languages' );
     }
     /**
      * Run plugin.
@@ -2879,47 +2051,16 @@ class EasyMap {
      * @since 1.0.0
      */
     public function run() {
-        // Plugin activation, not needed for this plugin atm :-)
-        // register_activation_hook( __FILE__, [$this, 'easymap_activate_plugin'] );
-
-        // Setup i18n. We use the 'init' action rather than 'plugins_loaded' as per
-        // https://developer.wordpress.org/reference/functions/load_plugin_textdomain/#user-contributed-notes
-        add_action( 'init',                      [$this, 'setup_locale']              );
-
-        // Admin setup
+        add_action( 'init', [$this, 'setup_locale'] );
         if ( is_admin() ) {
-            add_action( 'admin_enqueue_scripts', [$this, 'easymap_setup_admin_css']   );
-            add_action( 'admin_menu',            [$this, 'easymap_menu']              );
-            add_action( 'admin_init',            [$this, 'easymap_settings']          );
-
-            if ( defined( 'EASYMAP_DEBUG' ) && EASYMAP_DEBUG ) {
-                add_action( 'update_option', [$this, 'easymap_admin_debug_update_option'], 10, 3 );
-                add_action( 'updated_option', [$this, 'easymap_admin_debug_updated_option'], 10, 3 );
-            }
-
-            // Add CSS for tables
-            if ( ! empty( $_GET['page'] ) ) {
-                if ( $_GET['page'] == EASYMAP_LOCATION_LIST_PAGE_NAME ) {
-                    add_action( 'admin_head', [$this, 'easymap_admin_locations_css'] );
-                }
-            }
+            add_action( 'admin_enqueue_scripts', [$this, 'easymap_setup_admin_css'] );
+            add_action( 'admin_head-easymap_page_easymap-locations', [$this, 'easymap_admin_locations_css'] );
+            add_action( 'admin_menu', [$this, 'easymap_menu'] );
+            add_action( 'admin_init', [$this, 'easymap_settings'] );
         } else {
-        // Public setup
-            add_action( 'wp_enqueue_scripts',    [$this, 'easymap_setup_public_css']  );
+            add_action( 'wp_enqueue_scripts', [$this, 'easymap_setup_public_css'] );
+            add_action( 'wp_loaded', [$this, 'easymap_setup_public'] );
         }
-
-        // Other setup
-        add_action( 'wp_loaded',                 [$this, 'easymap_setup_public']      );
-        add_action( 'init',                      [$this, 'easymap_setup_other']       );
-        /*
-        add_action( 'wp_loaded',                 [$this, 'easymap_wp_loaded'] );
-        add_action( 'parse_request',             [$this, 'easymap_parse_request'] );
-        */
-
-        // add_action( 'wp',                  [$this, 'easymap_wp_main']              );
-        // add_action( 'pre_get_posts',       [$this, 'easymap_pgp']                  );
-        // Plugin deactivation, not needed atm :-)
-        // register_deactivation_hook( __FILE__, [$this, 'easymap_deactivate_plugin'] );
     }
 
 }// EasyMap
@@ -2935,4 +2076,12 @@ function run_easymaps() {
     $plugin->run();
 }
 
+function easymap_activate() {
+    if ( ! get_option( 'easymap-location-list' ) && ! get_option( 'easymap-google-geodata-api-key' ) &&
+         ! get_option( 'easymap-google-geocoding-api-key' ) ) {
+        add_option( 'easymap-map-provider', 'leaflet' );
+    }
+}
+
+register_activation_hook( __FILE__, __NAMESPACE__ . '\\easymap_activate' );
 run_easymaps();

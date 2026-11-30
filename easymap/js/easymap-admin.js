@@ -1,4 +1,4 @@
-(function( $ ) {
+(function() {
     'use strict';
 
     /**
@@ -35,6 +35,73 @@
     });
 
     var easymapAllTabs, easymapAllTabContent, easymapLocPri, easymapLocSec;
+
+    function easymapSetupMapProvider() {
+        const provider = document.getElementById( 'easymap-map-provider' );
+        if ( ! provider ) {
+            return;
+        }
+        const googleFields = document.querySelectorAll( '.easymap-google-only' );
+        function updateFields() {
+            googleFields.forEach( function( row ) {
+                row.classList.toggle( 'easymap-is-hidden', 'google' !== provider.value );
+            } );
+        }
+        provider.addEventListener( 'change', updateFields );
+        updateFields();
+    }
+
+    function easymapPreviewLines( element, lines ) {
+        element.textContent = '';
+        lines.forEach( function( line, index ) {
+            if ( index ) {
+                element.appendChild( document.createElement( 'br' ) );
+            }
+            element.appendChild( document.createTextNode( line ) );
+        } );
+    }
+
+    function easymapSetupTemplates() {
+        const select = document.getElementById( 'easymap-google-marker-address-template' );
+        if ( ! select ) {
+            return;
+        }
+        const input = document.getElementById( 'easymap-google-marker-address-data' );
+        const label = document.getElementById( 'easymap-google-marker-address-data-label' );
+        const preview = document.getElementById( 'easymap-template-address' );
+        const template = document.getElementById( 'easymap-template-display' );
+        const sample = {streetname: 'Some street', streetnumber: '68', city: 'Some city', state: 'Some state', postalcode: '12345'};
+
+        function updatePreview() {
+            const custom = select.value === select.getAttribute( 'data-custom-template' );
+            input.classList.toggle( 'easymap-is-hidden', !custom );
+            label.classList.toggle( 'easymap-is-hidden', !custom );
+            const value = custom ? input.value : select.options[select.selectedIndex].getAttribute( 'data-template' );
+            const lines = value.split( /\{br\}|\r?\n/ );
+            easymapPreviewLines( template, lines );
+            easymapPreviewLines( preview, lines.map( function( line ) {
+                return line.replace( /\{(\w+)\}/g, function( token, name ) {
+                    return Object.prototype.hasOwnProperty.call( sample, name ) ? sample[name] : '';
+                } );
+            } ) );
+        }
+
+        select.addEventListener( 'change', updatePreview );
+        input.addEventListener( 'input', updatePreview );
+        updatePreview();
+    }
+
+    function easymapSetupCoordinateCopy() {
+        const button = document.getElementById( 'easymap_copygeo' );
+        if ( button ) {
+            button.addEventListener( 'click', function() {
+                const coordinates = button.getAttribute( 'data-coord' ).split( ',' );
+                document.getElementById( 'pos_lat' ).value = coordinates[0];
+                document.getElementById( 'pos_long' ).value = coordinates[1];
+            } );
+        }
+    }
+
     /* Used to create event handlers with better context (for strict)*/
     function easymapPartial(fn, arg) {
         return function() {
@@ -117,12 +184,15 @@
         /* Adjust location edit form(s) if we have any */
         easymapLocPri = document.getElementById('easymap-location-primary');
         easymapLocSec = document.getElementById('easymap-location-secondary');
-        if (easymapLocPri && easymapLocPri) {
+        if (easymapLocPri && easymapLocSec) {
             /* Re-size to "parent" */
             /* easymapLocSec.style.width = ( easymapLocPri.getBoundingClientRect().width - 12) + 'px'; */
             /* This will be called on load as well */
             easymapLocationObserver.observe(easymapLocPri);
         }
+        easymapSetupMapProvider();
+        easymapSetupTemplates();
+        easymapSetupCoordinateCopy();
     };
     /* Make sure we are ready */
     if (document.readyState === "complete" ||
@@ -132,4 +202,4 @@
       document.addEventListener("DOMContentLoaded", easymapSetup);
     }
 
-})( jQuery );
+})();

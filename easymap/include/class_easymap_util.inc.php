@@ -32,15 +32,12 @@ namespace easymap;
 
 // If this file is called directly, abort.
 if ( ! defined( 'WPINC' ) ) {
-    error_log( basename(__FILE__) . ': WPINC not defined, exiting' );
     die;
 }
 if ( ! defined( 'ABSPATH' ) ) {
-    error_log( basename(__FILE__) . ': ABSPATH not defined, exiting' );
     die( '-1' );
 }
 if ( ! defined( 'EASYMAP_WORDPRESS_PLUGIN' ) ) {
-    error_log( basename(__FILE__) . ': EASYMAP_WORDPRESS_PLUGIN not defined, exiting' );
     die( '-1' );
 }
 

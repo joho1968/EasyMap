@@ -93,6 +93,11 @@
     background-color:white !important;
 }
 
+#easymap-map .leaflet-popup-content #easymap-info-window {
+    min-width:0;
+    overflow-wrap:anywhere;
+}
+
 .easymap-is-hidden {
     display:none;
 }

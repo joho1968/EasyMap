@@ -29,75 +29,21 @@
  *  Boston, MA  02110-1301, USA.
  */
 
-//  define( 'EASYMAP_UNINSTALL_TRACE', true );
+namespace easymap;
 
-defined( 'ABSPATH' ) || die( '-1' );
-// If uninstall not called from WordPress, then exit
-if ( ! defined( 'WP_UNINSTALL_PLUGIN' ) ) {
-    if ( defined( 'EASYMAP_UNINSTALL_TRACE' ) ) {
-        error_log( 'easymap-uninstall: init, WP_UNINSTALL_PLUGIN not defined' );
-    }
+if ( ! defined( 'ABSPATH' ) || ! defined( 'WP_UNINSTALL_PLUGIN' ) ) {
     exit;
 }
 
-/**
- * We don't check these anymore.
- * https://developer.wordpress.org/plugins/plugin-basics/uninstall-methods/
- */
-/*
-// If action is not to uninstall, then exit
-if ( empty( $_REQUEST['action'] ) || $_REQUEST['action'] !== 'delete-plugin' ) {
-    if ( defined( 'EASYMAP_UNINSTALL_TRACE' ) ) {
-        error_log( 'easymap-uninstall: REQUEST["action"] is not delete-plugin' );
-    }
-    exit;
+if ( '1' !== (string)get_option( 'easymap-settings-remove', '0' ) ) {
+    return;
 }
-// If it's not us, then exit
-if ( empty( $_REQUEST['slug'] ) || $_REQUEST['slug'] !== 'easymap' ) {
-    if ( defined( 'EASYMAP_UNINSTALL_TRACE' ) ) {
-        error_log( 'easymap-uninstall: REQUEST["slug"] is not easymap' );
-    }
-    exit;
-}
-// If we shouldn't do this, then exit
-if ( ! current_user_can( 'manage_options' ) || ! current_user_can( 'delete_plugins' ) ) {
-    if ( defined( 'EASYMAP_UNINSTALL_TRACE' ) ) {
-        error_log( 'easymap-uninstall: User is not allowed to manage/uninstall plugins' );
-    }
-    exit;
-}
-*/
 
-// Figure out if an uninstall should remove plugin settings
-$remove_settings = get_option( 'easymap-settings-remove', '0' );
+require_once __DIR__ . '/include/easymap-options.inc.php';
 
-if ( $remove_settings == '1' ) {
-    if ( defined( 'EASYMAP_UNINSTALL_TRACE' ) ) {
-        error_log( 'easymap-uninstall: uninstalling' );
-    }
-    delete_option( 'easymap-google-disable-notifications'   );
-    delete_option( 'easymap-google-geodata-api-key'         );
-    /*delete_option( 'easymap-google-default-marker-color'  );*/
-    delete_option( 'easymap-google-language'                );
-    delete_option( 'easymap-google-region'                  );
-    delete_option( 'easymap-google-country'                 );
-    delete_option( 'easymap-google-start-lat'               );
-    delete_option( 'easymap-google-start-lng'               );
-    delete_option( 'easymap-google-start-zoom'              );
-    delete_option( 'easymap-google-show-poi'                );
-    delete_option( 'easymap-google-show-transit'            );
-    delete_option( 'easymap-google-show-landscape'          );
-    delete_option( 'easymap-google-show-typeselector'       );
-    delete_option( 'easymap-google-marker-animation'        );
-    delete_option( 'easymap-google-marker-hovereffect'      );
-    delete_option( 'easymap-google-marker-address-template' );
-    delete_option( 'easymap-google-marker-address-data'     );
-    delete_option( 'easymap-settings-remove'                );
-    if ( defined( 'EASYMAP_UNINSTALL_TRACE' ) ) {
-        error_log( 'easymap-uninstall: ' . __FUNCTION__ . ' end' );
-    }
-} else {
-    if ( defined( 'EASYMAP_UNINSTALL_TRACE' ) ) {
-        error_log( 'easymap-uninstall: $remove_settings = ' . var_export( $remove_settings, true ) );
-    }
+foreach ( array_keys( easymap_options() ) as $easymap_option ) {
+    delete_option( $easymap_option );
 }
+delete_option( 'easymap-location-list' );
+delete_option( 'easymap-start-zoom' );
+delete_option( 'easymap-google-default-marker-color' );
